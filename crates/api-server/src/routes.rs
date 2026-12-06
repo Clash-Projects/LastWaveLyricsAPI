@@ -45,6 +45,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/admin/keys/revoke", post(admin_revoke_key))
         .route("/v1/admin/dbs", get(admin_list_dbs))
         .route("/v1/admin/load", get(admin_load))
+        .route("/v1/admin/collect", get(admin_collect))
         .route("/logo.png", get(|| async { png(LOGO_PNG) }))
         .route("/favicon.png", get(|| async { png(FAVICON_PNG) }))
         .route("/og.png", get(|| async { png(OG_PNG) }))
@@ -60,6 +61,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/docs/app.js", get(serve_js))
         .route("/studio/app.js", get(serve_js))
         .route("/v1/lyrics", get(get_lyrics).post(submit_lyrics))
+        .route("/v1/collect", post(collect))
         .route("/v1/search", get(search_tracks))
         .route("/v1/batch", post(batch_lyrics))
         .route("/api/get", get(lrclib_get_compat))
@@ -562,6 +564,41 @@ async fn get_lyrics(
     cached_response_from_track(&track, &headers, 86_400)
 }
 
+/// The lyrics in a submission, in whichever of ttml, lrc or lines it came; None when it has none.
+fn parse_lyrics_body(req: &SubmitLyricsRequest) -> Result<Option<(SyncType, Vec<LyricsLine>, Option<u64>)>, AppError> {
+    let parsed = if let Some(ttml) =
+        req.ttml.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let parsed = parse_ttml_with_duration(ttml)
+            .map_err(|e| AppError::BadRequest(format!("invalid TTML: {e}")))?
+            .ok_or_else(|| AppError::BadRequest("TTML contains no lyrics lines".to_owned()))?;
+        if parsed.0.lines.is_empty() {
+            return Err(AppError::BadRequest(
+                "TTML contains no non-empty lyrics lines".to_owned(),
+            ));
+        }
+        (parsed.0.sync_type, parsed.0.lines, parsed.1)
+    } else if let Some(lrc) = req.lrc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = parse_lrc(lrc)
+            .filter(|p| !p.lines.is_empty())
+            .ok_or_else(|| AppError::BadRequest("LRC contains no lyrics lines".to_owned()))?;
+        (parsed.sync_type, parsed.lines, None)
+    } else if let Some(lines) = req.lines.clone().filter(|l| !l.is_empty()) {
+        let has_words = lines
+            .iter()
+            .any(|l| l.words.as_ref().is_some_and(|w| !w.is_empty()));
+        let sync = if has_words {
+            SyncType::Word
+        } else {
+            SyncType::Line
+        };
+        (sync, lines, None)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(parsed))
+}
+
 async fn submit_lyrics(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -584,34 +621,7 @@ async fn submit_lyrics(
         ));
     }
 
-    let (sync_type, lines, parsed_dur_ms) = if let Some(ttml) =
-        req.ttml.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    {
-        let parsed = parse_ttml_with_duration(ttml)
-            .map_err(|e| AppError::BadRequest(format!("invalid TTML: {e}")))?
-            .ok_or_else(|| AppError::BadRequest("TTML contains no lyrics lines".to_owned()))?;
-        if parsed.0.lines.is_empty() {
-            return Err(AppError::BadRequest(
-                "TTML contains no non-empty lyrics lines".to_owned(),
-            ));
-        }
-        (parsed.0.sync_type, parsed.0.lines, parsed.1)
-    } else if let Some(lrc) = req.lrc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let parsed = parse_lrc(lrc)
-            .filter(|p| !p.lines.is_empty())
-            .ok_or_else(|| AppError::BadRequest("LRC contains no lyrics lines".to_owned()))?;
-        (parsed.sync_type, parsed.lines, None)
-    } else if let Some(lines) = req.lines.filter(|l| !l.is_empty()) {
-        let has_words = lines
-            .iter()
-            .any(|l| l.words.as_ref().is_some_and(|w| !w.is_empty()));
-        let sync = if has_words {
-            SyncType::Word
-        } else {
-            SyncType::Line
-        };
-        (sync, lines, None)
-    } else {
+    let Some((sync_type, lines, parsed_dur_ms)) = parse_lyrics_body(&req)? else {
         return Err(AppError::BadRequest(
             "provide one of ttml, lrc, or non-empty lines".to_owned(),
         ));
@@ -689,6 +699,120 @@ async fn submit_lyrics(
             "track already has line-synced lyrics; only word-synced upgrades are accepted"
                 .to_owned(),
         )),
+    }
+}
+
+/// ISRC shape: country (2 letters), registrant (3), year (2 digits), designation (5 digits).
+fn valid_isrc(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 12
+        && b[..2].iter().all(u8::is_ascii_uppercase)
+        && b[2..5].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && b[5..].iter().all(u8::is_ascii_digit)
+}
+
+const COLLECT_MAX_LINES: usize = 2000;
+const COLLECT_MAX_FIELD: usize = 300;
+const COLLECT_TOLERANCE_MS: u64 = 3000;
+
+/// Crowdsourced gap filling from apps: adds an ISRC to a track that has none, and lyrics for a song
+/// the catalogue lacks (or word sync for a line-synced one). Never replaces anything already there.
+/// No key needed; it shares each IP's /v1 request limit.
+async fn collect(State(state): State<AppState>, Json(req): Json<SubmitLyricsRequest>) -> Result<Response, AppError> {
+    let title = req.title.trim().to_owned();
+    let artist = req.artist.trim().to_owned();
+    if normalize_title(&title).is_empty() || normalize_artist(&artist).is_empty() {
+        return Err(AppError::BadRequest("non-empty title and artist are required".to_owned()));
+    }
+    if title.len() > COLLECT_MAX_FIELD || artist.len() > COLLECT_MAX_FIELD {
+        return Err(AppError::BadRequest("title or artist too long".to_owned()));
+    }
+    let isrc = req.isrc.as_deref().map(|s| s.trim().to_ascii_uppercase()).filter(|s| valid_isrc(s));
+    let lyrics = parse_lyrics_body(&req)?;
+    if lyrics.as_ref().is_some_and(|l| l.1.len() > COLLECT_MAX_LINES) {
+        return Err(AppError::BadRequest("too many lyrics lines".to_owned()));
+    }
+    if isrc.is_none() && lyrics.is_none() {
+        return Err(AppError::BadRequest("send an isrc or lyrics".to_owned()));
+    }
+    let duration_ms = to_duration_ms(req.duration, req.duration_ms)
+        .or_else(|| lyrics.as_ref().and_then(|l| l.2))
+        .filter(|d| *d > 0)
+        .ok_or_else(|| AppError::BadRequest("positive duration or durationMs is required".to_owned()))?;
+    let internal = |e: anyhow::Error| AppError::Internal(e.to_string());
+
+    let mut existing = match &isrc {
+        Some(i) => state.db.find_by_external_id("isrc", i).await.map_err(internal)?,
+        None => None,
+    };
+    if existing.is_none() {
+        existing = state
+            .db
+            .find_by_metadata(&title, &artist, Some(duration_ms), COLLECT_TOLERANCE_MS)
+            .await
+            .map_err(internal)?;
+    }
+
+    let mut isrc_added = false;
+    if let (Some(row), Some(i)) = (&existing, &isrc) {
+        let ids = state.db.external_ids_for(row.id).await.map_err(internal)?;
+        if !ids.iter().any(|(p, _)| p == "isrc") {
+            state.db.record_collected("isrc", row.id, Some(i.clone()), title.clone(), artist.clone()).await.map_err(internal)?;
+            isrc_added = true;
+        }
+    }
+
+    let mut lyrics_status = "skipped";
+    if let Some((sync_type, lines, _)) = lyrics {
+        let wanted = existing.as_ref().is_none_or(|r| r.sync_level < 2 && sync_type == SyncType::Word);
+        if wanted {
+            let album = req.album.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            let query = TrackQuery {
+                title: Some(title.clone()),
+                artist: Some(artist.clone()),
+                album: album.clone(),
+                duration_ms: Some(duration_ms),
+                isrc: isrc.clone(),
+                spotify_id: None,
+                yt_id: None,
+            };
+            let canonical = CanonicalLyricsResponse {
+                id: 0,
+                title: title.clone(),
+                artist: artist.clone(),
+                album,
+                duration_ms,
+                sync_type,
+                source: "lastwave".to_owned(),
+                duration_diff_ms: None,
+                lines,
+            };
+            match state.db.write_lyrics(canonical, query.external_pairs()).await.map_err(internal)? {
+                WriteOutcome::Created(row) => {
+                    warm_write_cache(&state, &query, &row).await;
+                    state.db.record_collected("lyrics", row.id, isrc.clone(), title.clone(), artist.clone()).await.map_err(internal)?;
+                    lyrics_status = "created";
+                }
+                WriteOutcome::UpgradedWordSync(row) => {
+                    warm_write_cache(&state, &query, &row).await;
+                    state.db.record_collected("upgrade", row.id, isrc.clone(), title.clone(), artist.clone()).await.map_err(internal)?;
+                    lyrics_status = "upgraded";
+                }
+                WriteOutcome::RejectedAlreadyWordSynced(_) | WriteOutcome::RejectedLineExists(_) => {}
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({ "isrcAdded": isrc_added, "lyrics": lyrics_status })).into_response())
+}
+
+async fn admin_collect(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_ok(&state, &headers) {
+        return unauthorized(&headers);
+    }
+    match state.db.collected_summary().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
 }
 
@@ -946,6 +1070,15 @@ fn read_linux_rss_bytes() -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn isrc_shape() {
+        assert!(super::valid_isrc("USUM71813192"));
+        assert!(super::valid_isrc("GBDUW0000053"));
+        assert!(!super::valid_isrc("usum71813192"));
+        assert!(!super::valid_isrc("USUM7181319"));
+        assert!(!super::valid_isrc("US-UM7181319"));
+    }
+
     use super::*;
     use crate::config::Config;
     use crate::db::DbPool;

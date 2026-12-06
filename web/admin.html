@@ -68,6 +68,7 @@
       <button type="button" role="radio" data-tab="submit" aria-checked="false">Submit track</button>
       <button type="button" role="radio" data-tab="dbs" aria-checked="false">Databases</button>
       <button type="button" role="radio" data-tab="load" aria-checked="false">Load</button>
+      <button type="button" role="radio" data-tab="collect" aria-checked="false">Collected</button>
       <button type="button" role="radio" data-tab="docs" aria-checked="false">Docs</button>
     </div>
 
@@ -90,6 +91,17 @@
         <div class="metric"><span class="metric-label">Load average</span><strong class="metric-value" id="l-load">–</strong><span class="metric-sub" id="l-load-sub">1 min</span></div>
       </div>
       <p class="load-note" id="l-note"></p>
+    </section>
+
+    <section id="tab-collect" hidden>
+      <p>What LastWave apps have filled in: ISRCs for tracks that had none, lyrics for songs that were missing, and word-sync upgrades. Updates every 5 seconds while this tab is open.</p>
+      <div class="metrics" style="margin-top:1rem">
+        <div class="metric"><span class="metric-label">ISRCs added</span><strong class="metric-value" id="c-isrc">–</strong><span class="metric-sub" id="c-isrc-sub"></span></div>
+        <div class="metric"><span class="metric-label">Lyrics added</span><strong class="metric-value" id="c-lyrics">–</strong><span class="metric-sub" id="c-lyrics-sub"></span></div>
+        <div class="metric"><span class="metric-label">Word-sync upgrades</span><strong class="metric-value" id="c-upgrade">–</strong><span class="metric-sub" id="c-upgrade-sub"></span></div>
+        <div class="metric"><span class="metric-label">All collected</span><strong class="metric-value" id="c-all">–</strong><span class="metric-sub" id="c-all-sub"></span></div>
+      </div>
+      <div class="log-table" id="c-recent" style="margin-top:1rem"></div>
     </section>
 
     <section id="tab-dbs" hidden>
@@ -261,9 +273,10 @@ $('new').addEventListener('submit', async (e) => {
 
 document.querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => {
   document.querySelectorAll('[data-tab]').forEach((x) => x.setAttribute('aria-checked', String(x === b)));
-  for (const t of ['keys', 'submit', 'dbs', 'load', 'docs']) $(`tab-${t}`).hidden = t !== b.dataset.tab;
+  for (const t of ['keys', 'submit', 'dbs', 'load', 'collect', 'docs']) $(`tab-${t}`).hidden = t !== b.dataset.tab;
   clearInterval(loadTimer);
   if (b.dataset.tab === 'load') { loadLoad(); loadTimer = setInterval(() => { if (!document.hidden) loadLoad(); }, 5000); }
+  if (b.dataset.tab === 'collect') { loadCollect(); loadTimer = setInterval(() => { if (!document.hidden) loadCollect(); }, 5000); }
 }));
 
 let loadTimer = 0;
@@ -280,6 +293,28 @@ async function loadLoad() {
   $('l-load').textContent = (d.loadAvg[0] ?? 0).toFixed(2);
   $('l-load-sub').textContent = `5 min ${(d.loadAvg[1] ?? 0).toFixed(2)} · 15 min ${(d.loadAvg[2] ?? 0).toFixed(2)}`;
   $('l-note').textContent = `${d.threads ?? '–'} threads · ${d.openFiles} open files · sampled over 0.5 s`;
+}
+
+const KIND_LABEL = { isrc: 'ISRC added', lyrics: 'lyrics added', upgrade: 'word-sync upgrade' };
+async function loadCollect() {
+  const { res, data: d } = await call('/v1/admin/collect');
+  if (!res.ok) { $('c-recent').replaceChildren(mk('p', 'placeholder', fail(res, d))); return; }
+  const t = (k) => d.totals[k] || { total: 0, last24h: 0 };
+  for (const k of ['isrc', 'lyrics', 'upgrade']) {
+    $(`c-${k}`).textContent = t(k).total.toLocaleString();
+    $(`c-${k}-sub`).textContent = `${t(k).last24h.toLocaleString()} in the last 24 h`;
+  }
+  const all = ['isrc', 'lyrics', 'upgrade'].reduce((a, k) => a + t(k).total, 0);
+  const day = ['isrc', 'lyrics', 'upgrade'].reduce((a, k) => a + t(k).last24h, 0);
+  $('c-all').textContent = all.toLocaleString();
+  $('c-all-sub').textContent = `${day.toLocaleString()} in the last 24 h`;
+  $('c-recent').replaceChildren(...(d.recent.length ? d.recent.map((e) => {
+    const r = mk('div', 'key-row');
+    const info = document.createElement('div');
+    info.append(mk('code', '', `${e.title} — ${e.artist}`), mk('small', '', [KIND_LABEL[e.kind] || e.kind, e.isrc, `track ${e.trackId}`, new Date(e.ts * 1000).toLocaleString()].filter(Boolean).join(' · ')));
+    r.append(info);
+    return r;
+  }) : [mk('p', 'placeholder', 'Nothing collected yet.')]));
 }
 
 document.querySelectorAll('[data-fmt]').forEach((b) => b.addEventListener('click', () => {

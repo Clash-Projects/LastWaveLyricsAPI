@@ -49,6 +49,30 @@ pub struct DbPool {
     delta_dir: Option<PathBuf>,
     shard_max_bytes: u64,
     base_shard_count: usize,
+    /// ISRCs and lyrics gathered from apps; base shards stay read-only, so ISRCs for their tracks live here.
+    collect: Option<Arc<std::sync::Mutex<Connection>>>,
+}
+
+const COLLECT_SQL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
+CREATE TABLE IF NOT EXISTS collected (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    track_id INTEGER NOT NULL,
+    isrc TEXT,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_collected_isrc ON collected (isrc);
+CREATE INDEX IF NOT EXISTS idx_collected_track ON collected (track_id);
+"#;
+
+fn open_collect_db(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path).with_context(|| format!("failed to open SQLite DB {path:?}"))?;
+    conn.execute_batch(COLLECT_SQL)?;
+    Ok(conn)
 }
 
 const READ_ONLY_PRAGMAS_SQL: &str = r#"
@@ -102,6 +126,7 @@ impl DbPool {
             delta_dir: None,
             shard_max_bytes: u64::MAX,
             base_shard_count: 0,
+            collect: None,
         })
     }
 
@@ -178,6 +203,7 @@ impl DbPool {
             delta_dir: Some(delta_dir.to_path_buf()),
             shard_max_bytes: eff_max,
             base_shard_count,
+            collect: Some(Arc::new(std::sync::Mutex::new(open_collect_db(&delta_dir.join("collect.db"))?))),
         })
     }
 
@@ -222,7 +248,89 @@ impl DbPool {
                 out.extend(rows);
             }
         }
+        if !out.iter().any(|(p, _)| p == "isrc") {
+            if let Some(isrc) = self.collected_isrc_for(track_id).await? {
+                out.push(("isrc".to_owned(), isrc));
+            }
+        }
         Ok(out)
+    }
+
+    async fn with_collect<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<Option<T>> {
+        let Some(conn) = self.collect.clone() else { return Ok(None) };
+        let out = tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().map_err(|_| anyhow::anyhow!("collect db lock poisoned"))?;
+            f(&guard).map_err(anyhow::Error::from)
+        })
+        .await??;
+        Ok(Some(out))
+    }
+
+    async fn collected_isrc_for(&self, track_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .with_collect(move |c| {
+                c.query_row("SELECT isrc FROM collected WHERE track_id = ?1 AND isrc IS NOT NULL LIMIT 1", params![track_id], |r| r.get(0))
+                    .optional()
+            })
+            .await?
+            .flatten())
+    }
+
+    pub async fn record_collected(&self, kind: &'static str, track_id: i64, isrc: Option<String>, title: String, artist: String) -> Result<()> {
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        self.with_collect(move |c| {
+            c.execute(
+                "INSERT INTO collected (ts, kind, track_id, isrc, title, artist) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![ts, kind, track_id, isrc, title, artist],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn collected_summary(&self) -> Result<serde_json::Value> {
+        let v = self
+            .with_collect(|c| {
+                let mut totals = serde_json::Map::new();
+                let mut stmt = c.prepare("SELECT kind, COUNT(*), SUM(ts >= strftime('%s','now') - 86400) FROM collected GROUP BY kind")?;
+                for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?)))? {
+                    let (kind, all, day) = row?;
+                    totals.insert(kind, serde_json::json!({ "total": all, "last24h": day.unwrap_or(0) }));
+                }
+                let mut stmt = c.prepare("SELECT ts, kind, track_id, isrc, title, artist FROM collected ORDER BY id DESC LIMIT 25")?;
+                let recent = stmt
+                    .query_map([], |r| {
+                        Ok(serde_json::json!({
+                            "ts": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "trackId": r.get::<_, i64>(2)?,
+                            "isrc": r.get::<_, Option<String>>(3)?, "title": r.get::<_, String>(4)?, "artist": r.get::<_, String>(5)?,
+                        }))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(serde_json::json!({ "totals": totals, "recent": recent }))
+            })
+            .await?;
+        Ok(v.unwrap_or_else(|| serde_json::json!({ "totals": {}, "recent": [] })))
+    }
+
+    pub async fn track_by_id(&self, id: i64) -> Result<Option<DbTrackRow>> {
+        let pools = self.read_pools.read().await.clone();
+        let futs = pools.into_iter().map(|pool| {
+            tokio::task::spawn_blocking(move || -> Result<Option<DbTrackRow>> {
+                let conn = pool.get()?;
+                Ok(conn
+                    .query_row("SELECT id, sync_level, payload_gzip FROM tracks WHERE id = ?1", params![id], row_to_track)
+                    .optional()?)
+            })
+        });
+        for res in join_all(futs).await {
+            if let Ok(Ok(Some(hit))) = res {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn find_by_external_id(
@@ -258,6 +366,19 @@ impl DbPool {
                 if replace {
                     best = Some(hit);
                 }
+            }
+        }
+        if best.is_none() && provider == "isrc" {
+            let isrc = external_id.to_ascii_uppercase();
+            let collected = self
+                .with_collect(move |c| {
+                    c.query_row("SELECT track_id FROM collected WHERE isrc = ?1 LIMIT 1", params![isrc], |r| r.get::<_, i64>(0))
+                        .optional()
+                })
+                .await?
+                .flatten();
+            if let Some(track_id) = collected {
+                best = self.track_by_id(track_id).await?;
             }
         }
         Ok(best)
