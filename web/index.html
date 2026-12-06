@@ -24,7 +24,7 @@
   <meta name="twitter:image" content="https://clashgram.org/og.png">
   <link rel="icon" type="image/png" href="/favicon.png">
   <link rel="apple-touch-icon" href="/logo.png">
-  <link rel="stylesheet" href="./styles.css?v=18">
+  <link rel="stylesheet" href="./styles.css?v=19">
 </head>
 <body>
   <header class="topbar">
@@ -66,6 +66,14 @@
       <button id="btn-prev-page" type="button" class="link-btn">Previous</button>
       <button id="btn-next-page" type="button" class="link-btn">Next</button>
     </div>
+    <footer class="site-foot">
+      <span>&copy; 2026 Lastwave Lyrics</span>
+      <nav aria-label="Legal">
+        <a href="/terms" data-view-link="terms">Terms of use</a>
+        <a href="/privacy" data-view-link="privacy">Privacy policy</a>
+        <a href="/api-terms" data-view-link="apiterms">API terms</a>
+      </nav>
+    </footer>
   </main>
 
   <main id="view-song" class="song" hidden>
@@ -484,6 +492,103 @@
     </aside>
   </div>
 
+  <main id="view-terms" class="about legal" hidden>
+    <p class="kicker">Legal</p>
+    <h1>Terms of use</h1>
+    <p class="legal-date">Last updated 6 December 2026</p>
+    <p class="lead">By using clashgram.org you agree to these terms. They are short on purpose.</p>
+    <section>
+      <h2>The service</h2>
+      <p>Lastwave Lyrics is a free, open-source lyrics service. You can search for songs, read time-synced lyrics and use them for personal, non-commercial purposes such as following along with music.</p>
+    </section>
+    <section>
+      <h2>Lyrics and copyright</h2>
+      <p>Lyrics belong to their songwriters and publishers. We do not claim ownership of any lyrics, and showing them here does not give you any rights to them. If you own the rights to lyrics shown here and want them removed, email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a> with the song and proof of ownership, and we will take them down promptly.</p>
+    </section>
+    <section>
+      <h2>Fair use of the site</h2>
+      <p>Do not try to break, overload or get around the limits of the service, scrape the whole catalog, or use it to harass anyone or break the law. We may block access that harms the service or other users.</p>
+    </section>
+    <section>
+      <h2>Contributions</h2>
+      <p>If you submit lyrics with a contributor key, you confirm you have the right to share them, and you allow us to store, show and serve them through the site and the API.</p>
+    </section>
+    <section>
+      <h2>No warranty</h2>
+      <p>The service is provided as is, without any warranty. Lyrics or timings may be wrong or incomplete, and the service may change, slow down or stop at any time. To the extent the law allows, we are not liable for any loss that comes from using it.</p>
+    </section>
+    <section>
+      <h2>Source code</h2>
+      <p>The code that runs this site is licensed under the GPL-3.0. That license covers the code only, not the lyrics.</p>
+    </section>
+    <section>
+      <h2>Changes and contact</h2>
+      <p>We may update these terms; the date above shows the latest version. Questions: <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a>.</p>
+    </section>
+  </main>
+
+  <main id="view-privacy" class="about legal" hidden>
+    <p class="kicker">Legal</p>
+    <h1>Privacy policy</h1>
+    <p class="legal-date">Last updated 6 December 2026</p>
+    <p class="lead">No accounts, no cookies, no ads, no tracking. Here is exactly what happens to your data.</p>
+    <section>
+      <h2>What our server sees</h2>
+      <p>Like every website, our server receives your IP address and browser details (the User-Agent) with each request. We use your IP address only in memory, to apply rate limits and to block repeated wrong admin passwords. It is not written to disk and is forgotten within minutes.</p>
+    </section>
+    <section>
+      <h2>The public request log</h2>
+      <p>The <a href="/logs" data-view-link="logs">Logs</a> page shows recent API requests: the time, method, path without search terms, status, response time and User-Agent. It never shows IP addresses. The log lives in memory and is cleared whenever the server restarts.</p>
+    </section>
+    <section>
+      <h2>Stored in your browser</h2>
+      <p>We keep a few small items in your browser&rsquo;s local storage, never sent to us: cover art addresses, so covers load instantly next time, and your preferred code language in the API docs. You can clear them at any time in your browser settings.</p>
+    </section>
+    <section>
+      <h2>Other services</h2>
+      <p>Pages are delivered through Cloudflare, which processes requests to protect and speed up the site under its own privacy policy. To show cover art, your browser asks Apple&rsquo;s public iTunes Search API and YouTube&rsquo;s image servers directly, sending the song title and artist. Those requests go from your browser to them, not through us.</p>
+    </section>
+    <section>
+      <h2>Technical logs</h2>
+      <p>Our hosting infrastructure may keep standard technical logs, such as IP address and time, for a short period, only for security and to prevent abuse.</p>
+    </section>
+    <section>
+      <h2>Contributions and contact</h2>
+      <p>Lyrics submitted with a contributor key are stored and shown publicly. We do not sell or share personal data. For any privacy question or request, email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a>.</p>
+    </section>
+  </main>
+
+  <main id="view-api-terms" class="about legal" hidden>
+    <p class="kicker">Legal</p>
+    <h1>API terms</h1>
+    <p class="legal-date">Last updated 6 December 2026</p>
+    <p class="lead">The API is free and needs no key to read. In return, please follow these rules.</p>
+    <section>
+      <h2>Identify your app</h2>
+      <p>Send a <code>User-Agent</code> header with your app&rsquo;s name and version and a link or contact email, for example <code>MyPlayer/1.2 (https://myplayer.app)</code>. Browser apps that cannot set it can send <code>X-Client-ID</code> instead. Anonymous bulk traffic may be blocked.</p>
+    </section>
+    <section>
+      <h2>Give credit</h2>
+      <p>Wherever you show lyrics from the API, mention Lastwave Lyrics and link to <a href="https://clashgram.org">clashgram.org</a>.</p>
+    </section>
+    <section>
+      <h2>Rate limits</h2>
+      <p>Requests are rate limited. When you get a <code>429</code> response, wait for the time in the <code>Retry-After</code> header before trying again; ignoring it may get your app blocked. To lift the limit for your app, email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a> and tell us what you are building.</p>
+    </section>
+    <section>
+      <h2>Do not</h2>
+      <p>Mirror or download the whole catalog through the API, resell access to it, get around the rate limits with many IP addresses, or use it in a way that harms the service or other users.</p>
+    </section>
+    <section>
+      <h2>Contributor keys</h2>
+      <p>Keys are personal: do not share or publish them. Only submit lyrics you have the right to share. We can revoke a key at any time.</p>
+    </section>
+    <section>
+      <h2>Lyrics rights and availability</h2>
+      <p>The API gives you no rights to the lyrics themselves; they belong to their owners, and you are responsible for how you use them. The API comes with no uptime guarantee and may change or stop at any time. We may block apps that break these terms.</p>
+    </section>
+  </main>
+
   <main id="view-logs" class="logs" hidden>
     <div class="logs-head">
       <h1>Logs <span class="live" id="live-dot" title="Auto-refreshing every 5 s"></span></h1>
@@ -574,6 +679,7 @@
         <li><strong>Give credit.</strong> Wherever you show our lyrics, mention Lastwave Lyrics and link to <a href="https://clashgram.org">clashgram.org</a>.</li>
       </ol>
       <p>To keep things fair, requests are rate limited. Need the limit lifted? Email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a> and tell us what you’re building.</p>
+      <p>Read the full <a href="/api-terms" data-view-link="apiterms">API terms</a>, <a href="/terms" data-view-link="terms">terms of use</a> and <a href="/privacy" data-view-link="privacy">privacy policy</a>.</p>
     </section>
     <section id="dumps">
       <h2>Dumps and dataset</h2>
@@ -587,6 +693,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="./app.js?v=15" type="module"></script>
+  <script src="./app.js?v=16" type="module"></script>
 </body>
 </html>

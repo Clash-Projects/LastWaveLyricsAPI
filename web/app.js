@@ -33,6 +33,9 @@ const VIEWS = {
   logs: { node: 'view-logs', nav: 'nav-logs', path: '/logs', title: 'Logs · Lastwave Lyrics' },
   about: { node: 'view-about', nav: 'nav-about', path: '/about', title: 'About · Lastwave Lyrics' },
   song: { node: 'view-song', nav: null, path: '/song', title: 'Lyrics · Lastwave Lyrics' },
+  terms: { node: 'view-terms', nav: null, path: '/terms', title: 'Terms of use · Lastwave Lyrics' },
+  privacy: { node: 'view-privacy', nav: null, path: '/privacy', title: 'Privacy policy · Lastwave Lyrics' },
+  apiterms: { node: 'view-api-terms', nav: null, path: '/api-terms', title: 'API terms · Lastwave Lyrics' },
 };
 
 function viewFromPath(path) {
@@ -40,6 +43,9 @@ function viewFromPath(path) {
   if (path.startsWith('/logs')) return 'logs';
   if (path.startsWith('/about')) return 'about';
   if (path.startsWith('/song')) return 'song';
+  if (path.startsWith('/terms')) return 'terms';
+  if (path.startsWith('/privacy')) return 'privacy';
+  if (path.startsWith('/api-terms')) return 'apiterms';
   return 'home';
 }
 function moveInk() {
@@ -349,7 +355,7 @@ function findCover(title, artist, urgent = false) {
     coverCache.set(key, stored != null ? Promise.resolve(stored || null) : new Promise((resolve) => {
       const job = async () => {
         const url = await lookupCover(title, artist);
-        try { localStorage.setItem(COVER_PREFIX + key, url); } catch { /* storage full or blocked */ }
+        try { localStorage.setItem(COVER_PREFIX + key, url); } catch { }
         resolve(url || null);
       };
       if (urgent) coverQueue.unshift(job);

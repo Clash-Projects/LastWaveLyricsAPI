@@ -10,7 +10,7 @@ fn edge_ttl(path: &str, versioned: bool) -> Option<u32> {
         "/v1/lyrics" | "/api/get" => Some(86_400),
         "/v1/search" => Some(3_600),
         "/logo.png" | "/favicon.png" | "/favicon.ico" | "/og.png" => Some(604_800),
-        "/" | "/docs" | "/docs/" | "/logs" | "/logs/" | "/about" | "/about/" | "/song" | "/studio" | "/studio/" => Some(300),
+        "/" | "/docs" | "/docs/" | "/logs" | "/logs/" | "/about" | "/about/" | "/song" | "/terms" | "/privacy" | "/api-terms" | "/studio" | "/studio/" => Some(300),
         p if p.starts_with("/v1/track/") => Some(86_400),
         p if p.ends_with(".css") || p.ends_with(".js") => Some(if versioned { 31_536_000 } else { 300 }),
         _ => None,
