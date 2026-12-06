@@ -298,6 +298,87 @@ function setDocsLanguage(lang) {
 document.querySelectorAll('.code-tab').forEach((tab) => tab.addEventListener('click', () => setDocsLanguage(tab.dataset.lang)));
 document.querySelectorAll('code[data-hl]').forEach((node) => highlight(node, node.dataset.hl));
 
+const TRY = {
+  lyrics: { path: '/v1/lyrics', fields: [['title', 'Wildest Dreams'], ['artist', 'Taylor Swift'], ['album', ''], ['duration', ''], ['isrc', '']] },
+  search: { path: '/v1/search', fields: [['q', 'blinding lights'], ['limit', '5'], ['offset', '']] },
+  track: { path: '/v1/track/{id}', fields: [['id', '2']] },
+  lrclib: { path: '/api/get', fields: [['track_name', 'Blinding Lights'], ['artist_name', 'The Weeknd'], ['duration', '']] },
+  health: { path: '/health', fields: [] },
+};
+
+function tryUrl(spec, inputs) {
+  let path = spec.path;
+  const params = new URLSearchParams();
+  inputs.forEach((input) => {
+    const v = input.value.trim();
+    if (path.includes(`{${input.name}}`)) path = path.replace(`{${input.name}}`, encodeURIComponent(v));
+    else if (v) params.set(input.name, v);
+  });
+  const qs = params.toString();
+  return `${API_BASE}${path}${qs ? `?${qs}` : ''}`;
+}
+
+function mountTry(box) {
+  const spec = TRY[box.dataset.try];
+  const head = el('div', 'try-head');
+  head.append(el('span', 'try-title', 'Try it'));
+  const send = el('button', 'try-send', 'Send request');
+  send.type = 'button';
+  head.append(send);
+  const url = el('code', 'try-url');
+  const form = el('form', 'try-fields');
+  const inputs = spec.fields.map(([name, value]) => {
+    const label = el('label', 'try-field');
+    label.append(el('span', null, name));
+    const input = el('input');
+    Object.assign(input, { name, value, placeholder: 'optional', autocomplete: 'off', spellcheck: false });
+    label.append(input);
+    form.append(label);
+    return input;
+  });
+  const out = el('div', 'try-out');
+  out.hidden = true;
+  const sync = () => { url.textContent = `GET ${tryUrl(spec, inputs).replace(API_BASE, '')}`; };
+  sync();
+  form.addEventListener('input', sync);
+  let ctrl = null;
+  const run = async () => {
+    ctrl?.abort();
+    ctrl = new AbortController();
+    send.disabled = true;
+    send.textContent = 'Sending…';
+    const t0 = performance.now();
+    try {
+      const res = await fetch(tryUrl(spec, inputs), { signal: ctrl.signal, cache: 'no-store' });
+      const text = await res.text();
+      const ms = Math.round(performance.now() - t0);
+      let pretty = text;
+      try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch { }
+      const meta = el('div', 'try-meta');
+      meta.append(el('span', `status-pill s${String(res.status)[0]}xx`, String(res.status)), el('span', null, `${ms} ms`), el('span', null, `${(new Blob([text]).size / 1024).toFixed(1)} KB`));
+      const pre = el('pre');
+      pre.tabIndex = 0;
+      const code = el('code', null, pretty);
+      if (pretty.length < 300000) highlight(code, 'json');
+      pre.append(code);
+      out.replaceChildren(meta, pre);
+      out.hidden = false;
+    } catch (err) {
+      if (isAbort(err)) return;
+      out.replaceChildren(el('div', 'try-meta', `Request failed: ${err.message}`));
+      out.hidden = false;
+    } finally {
+      send.disabled = false;
+      send.textContent = 'Send request';
+    }
+  };
+  send.addEventListener('click', run);
+  form.addEventListener('submit', (e) => { e.preventDefault(); run(); });
+  if (inputs.length) form.append(Object.assign(el('button'), { type: 'submit', hidden: true }));
+  box.append(head, url, ...(inputs.length ? [form] : []), out);
+}
+document.querySelectorAll('[data-try]').forEach(mountTry);
+
 const docsFilter = $('docs-filter');
 docsFilter.addEventListener('input', () => {
   const q = docsFilter.value.trim().toLowerCase();
@@ -462,13 +543,13 @@ function collapseHero(collapse) {
   if (delta) bar.animate([{ transform: `translateY(${delta}px)` }, { transform: 'none' }], { duration: 220, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' });
 }
 
-async function runSearch(suggested = '') {
-  const q = suggested || $('search-q').value.trim();
+async function runSearch() {
+  const q = $('search-q').value.trim();
   if (!q) return;
   const seq = ++searchSeq;
   state.query = q;
   $('search-meta').textContent = '';
-  collapseHero(!suggested);
+  collapseHero(true);
   const key = `${q.toLowerCase()}|${state.offset}|${state.limit}`;
   if (!searchCache.has(key)) {
     $('search-results').setAttribute('aria-busy', 'true');
@@ -479,8 +560,7 @@ async function runSearch(suggested = '') {
     if (seq !== searchSeq) return;
     const list = $('search-results');
     list.replaceChildren(...(items.length ? items.map(resultCard) : [placeholder('No results. Try fewer words.')]));
-    $('search-pager').hidden = !!suggested || (state.offset === 0 && items.length < state.limit);
-    if (suggested) $('search-meta').textContent = 'Suggested';
+    $('search-pager').hidden = state.offset === 0 && items.length < state.limit;
     $('btn-prev-page').disabled = state.offset === 0;
     $('btn-next-page').disabled = items.length < state.limit;
   } catch (err) {
@@ -498,14 +578,10 @@ function resetSearch() {
   state.offset = 0;
   $('search-meta').textContent = '';
   $('search-pager').hidden = true;
+  $('search-results').replaceChildren();
+  $('search-results').removeAttribute('aria-busy');
   closeSuggest();
-  suggest();
-}
-
-const SUGGESTED = ['Taylor Swift', 'The Weeknd', 'Coldplay', 'Billie Eilish', 'Ed Sheeran', 'Dua Lipa', 'Arijit Singh', 'Imagine Dragons'];
-function suggest() {
-  state.offset = 0;
-  runSearch(SUGGESTED[Math.floor(Math.random() * SUGGESTED.length)]);
+  collapseHero(false);
 }
 const sug = { items: [], active: -1, seq: 0 };
 const SUGGEST_MAX = 6;
@@ -927,7 +1003,6 @@ document.querySelectorAll('#view-logs [data-filter]').forEach((btn) => {
   });
 });
 const startView = viewFromPath(window.location.pathname);
-if (startView === 'home' && !window.location.hash.startsWith('#doc-')) suggest();
 if (startView === 'song') {
   const q = Object.fromEntries(new URLSearchParams(window.location.search));
   if (q.title || q.isrc) loadTrack(q);
