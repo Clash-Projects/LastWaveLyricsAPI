@@ -1031,7 +1031,7 @@ mark { background: none; color: #fff; font-weight: 600; }
 .lyrics.fade-in { animation: fade 0.15s ease-out both; }
 .lyrics[aria-busy="true"] { opacity: 1; }
 
-.site-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.75rem 1.5rem; margin-top: 5rem; padding: 1.5rem 0.9rem 0; box-shadow: 0 -1px 0 var(--border-soft); color: var(--faint); font-size: 0.8rem; }
+.site-foot { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 0.75rem 1.5rem; margin-top: 5rem; padding: 1.5rem 0.9rem 0; box-shadow: 0 -1px 0 var(--border-soft); color: var(--faint); font-size: 0.8rem; }
 .site-foot nav { display: flex; flex-wrap: wrap; gap: 0.4rem 1.25rem; }
 .site-foot a { color: var(--faint); text-decoration: none; transition: color 0.15s; }
 .site-foot a:hover { color: var(--text); }
