@@ -101,7 +101,17 @@
         <div class="metric"><span class="metric-label">Word-sync upgrades</span><strong class="metric-value" id="c-upgrade">–</strong><span class="metric-sub" id="c-upgrade-sub"></span></div>
         <div class="metric"><span class="metric-label">All collected</span><strong class="metric-value" id="c-all">–</strong><span class="metric-sub" id="c-all-sub"></span></div>
       </div>
+      <form id="c-filter" class="row" style="margin-top:1rem">
+        <div class="segmented" role="radiogroup" aria-label="Show">
+          <button type="button" role="radio" data-ckind="" aria-checked="true">All</button>
+          <button type="button" role="radio" data-ckind="isrc" aria-checked="false">ISRCs</button>
+          <button type="button" role="radio" data-ckind="lyrics" aria-checked="false">Lyrics</button>
+          <button type="button" role="radio" data-ckind="upgrade" aria-checked="false">Upgrades</button>
+        </div>
+        <input id="c-q" type="search" placeholder="Song, artist or ISRC" maxlength="100" aria-label="Search collected">
+      </form>
       <div class="log-table" id="c-recent" style="margin-top:1rem"></div>
+      <p style="margin-top:.75rem"><button type="button" class="btn btn-quiet" id="c-more" hidden>Load older</button></p>
     </section>
 
     <section id="tab-dbs" hidden>
@@ -296,9 +306,27 @@ async function loadLoad() {
 }
 
 const KIND_LABEL = { isrc: 'ISRC added', lyrics: 'lyrics added', upgrade: 'word-sync upgrade' };
-async function loadCollect() {
-  const { res, data: d } = await call('/v1/admin/collect');
-  if (!res.ok) { $('c-recent').replaceChildren(mk('p', 'placeholder', fail(res, d))); return; }
+let cKind = '';
+let cOlder = false; // true once "Load older" was used: live refresh would yank the list back to the top
+function collectRow(e) {
+  const r = mk('div', 'key-row');
+  const info = document.createElement('div');
+  info.append(mk('code', '', `${e.title} — ${e.artist}`), mk('small', '', [KIND_LABEL[e.kind] || e.kind, e.isrc, `track ${e.trackId}`, new Date(e.ts * 1000).toLocaleString()].filter(Boolean).join(' · ')));
+  r.append(info);
+  r.dataset.id = e.id;
+  return r;
+}
+async function loadCollect(older) {
+  const holdList = !older && cOlder; // live tick while older pages are open: totals only
+  const params = new URLSearchParams();
+  if (cKind) params.set('kind', cKind);
+  const q = $('c-q').value.trim();
+  if (q) params.set('q', q);
+  const box = $('c-recent');
+  const last = older && box.lastElementChild?.dataset.id;
+  if (last) params.set('before', last);
+  const { res, data: d } = await call(`/v1/admin/collect?${params}`);
+  if (!res.ok) { box.replaceChildren(mk('p', 'placeholder', fail(res, d))); return; }
   const t = (k) => d.totals[k] || { total: 0, last24h: 0 };
   for (const k of ['isrc', 'lyrics', 'upgrade']) {
     $(`c-${k}`).textContent = t(k).total.toLocaleString();
@@ -308,14 +336,22 @@ async function loadCollect() {
   const day = ['isrc', 'lyrics', 'upgrade'].reduce((a, k) => a + t(k).last24h, 0);
   $('c-all').textContent = all.toLocaleString();
   $('c-all-sub').textContent = `${day.toLocaleString()} in the last 24 h`;
-  $('c-recent').replaceChildren(...(d.recent.length ? d.recent.map((e) => {
-    const r = mk('div', 'key-row');
-    const info = document.createElement('div');
-    info.append(mk('code', '', `${e.title} — ${e.artist}`), mk('small', '', [KIND_LABEL[e.kind] || e.kind, e.isrc, `track ${e.trackId}`, new Date(e.ts * 1000).toLocaleString()].filter(Boolean).join(' · ')));
-    r.append(info);
-    return r;
-  }) : [mk('p', 'placeholder', 'Nothing collected yet.')]));
+  if (holdList) return;
+  const rows = d.recent.map(collectRow);
+  if (older) box.append(...rows);
+  else box.replaceChildren(...(rows.length ? rows : [mk('p', 'placeholder', q || cKind ? 'Nothing matches.' : 'Nothing collected yet.')]));
+  $('c-more').hidden = d.recent.length < 25;
 }
+function resetCollect() { cOlder = false; loadCollect(); }
+document.querySelectorAll('[data-ckind]').forEach((b) => b.addEventListener('click', () => {
+  cKind = b.dataset.ckind;
+  document.querySelectorAll('[data-ckind]').forEach((x) => x.setAttribute('aria-checked', String(x === b)));
+  resetCollect();
+}));
+let cSearchTimer = 0;
+$('c-q').addEventListener('input', () => { clearTimeout(cSearchTimer); cSearchTimer = setTimeout(resetCollect, 250); });
+$('c-filter').addEventListener('submit', (e) => { e.preventDefault(); resetCollect(); });
+$('c-more').addEventListener('click', () => { cOlder = true; loadCollect(true); });
 
 document.querySelectorAll('[data-fmt]').forEach((b) => b.addEventListener('click', () => {
   fmt = b.dataset.fmt;

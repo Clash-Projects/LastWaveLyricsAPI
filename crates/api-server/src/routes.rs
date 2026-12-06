@@ -806,11 +806,20 @@ async fn collect(State(state): State<AppState>, Json(req): Json<SubmitLyricsRequ
     Ok(Json(serde_json::json!({ "isrcAdded": isrc_added, "lyrics": lyrics_status })).into_response())
 }
 
-async fn admin_collect(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct CollectedParams {
+    kind: Option<String>,
+    q: Option<String>,
+    before: Option<i64>,
+}
+
+async fn admin_collect(State(state): State<AppState>, headers: HeaderMap, Query(p): Query<CollectedParams>) -> Response {
     if !admin_ok(&state, &headers) {
         return unauthorized(&headers);
     }
-    match state.db.collected_summary().await {
+    let kind = p.kind.filter(|k| matches!(k.as_str(), "isrc" | "lyrics" | "upgrade"));
+    let q = p.q.map(|q| q.trim().chars().take(100).collect::<String>()).filter(|q| !q.is_empty());
+    match state.db.collected_summary(kind, q, p.before).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }

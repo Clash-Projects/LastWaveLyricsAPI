@@ -291,21 +291,30 @@ impl DbPool {
         Ok(())
     }
 
-    pub async fn collected_summary(&self) -> Result<serde_json::Value> {
+    /// Totals per kind, plus one page (25) of entries, newest first: optionally one kind, a text
+    /// match on title/artist/ISRC, and only entries older than `before` (an entry id) for paging.
+    pub async fn collected_summary(&self, kind: Option<String>, q: Option<String>, before: Option<i64>) -> Result<serde_json::Value> {
         let v = self
-            .with_collect(|c| {
+            .with_collect(move |c| {
                 let mut totals = serde_json::Map::new();
                 let mut stmt = c.prepare("SELECT kind, COUNT(*), SUM(ts >= strftime('%s','now') - 86400) FROM collected GROUP BY kind")?;
                 for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?)))? {
                     let (kind, all, day) = row?;
                     totals.insert(kind, serde_json::json!({ "total": all, "last24h": day.unwrap_or(0) }));
                 }
-                let mut stmt = c.prepare("SELECT ts, kind, track_id, isrc, title, artist FROM collected ORDER BY id DESC LIMIT 25")?;
+                let like = q.map(|q| format!("%{}%", q.replace('!', "!!").replace('%', "!%").replace('_', "!_")));
+                let mut stmt = c.prepare(
+                    "SELECT id, ts, kind, track_id, isrc, title, artist FROM collected
+                     WHERE (?1 IS NULL OR kind = ?1)
+                       AND (?2 IS NULL OR title LIKE ?2 ESCAPE '!' OR artist LIKE ?2 ESCAPE '!' OR isrc LIKE ?2 ESCAPE '!')
+                       AND (?3 IS NULL OR id < ?3)
+                     ORDER BY id DESC LIMIT 25",
+                )?;
                 let recent = stmt
-                    .query_map([], |r| {
+                    .query_map(params![kind, like, before], |r| {
                         Ok(serde_json::json!({
-                            "ts": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "trackId": r.get::<_, i64>(2)?,
-                            "isrc": r.get::<_, Option<String>>(3)?, "title": r.get::<_, String>(4)?, "artist": r.get::<_, String>(5)?,
+                            "id": r.get::<_, i64>(0)?, "ts": r.get::<_, i64>(1)?, "kind": r.get::<_, String>(2)?, "trackId": r.get::<_, i64>(3)?,
+                            "isrc": r.get::<_, Option<String>>(4)?, "title": r.get::<_, String>(5)?, "artist": r.get::<_, String>(6)?,
                         }))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
