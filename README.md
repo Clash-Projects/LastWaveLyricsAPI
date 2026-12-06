@@ -67,7 +67,7 @@ curl "https://clashgram.org/v1/lyrics?title=Wildest+Dreams&artist=Taylor+Swift"
 
 - [LRCLIB](https://lrclib.net) for the inspiration behind this project and for its open lyrics dataset.
 - [AMLL TTML DB](https://github.com/amll-dev/amll-ttml-db) (amll-dev) for its word-synced TTML lyrics dataset.
-- [Lastwave](https://github.com/Clash-Projects) for collecting and curating the dataset.
+- [Clash Projects](https://github.com/Clash-Projects) for collecting and curating the dataset.
 
 Lyrics belong to their respective owners.
 
