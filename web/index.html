@@ -1,0 +1,592 @@
+<!doctype html>
+<!-- hey, you read the source 👀 the lyrics are free, the compute is not. say hi: hello@clashprojects.in -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#09090b">
+  <title>Lastwave Lyrics</title>
+  <meta name="description" content="Find the words. Time-synced lyrics, line by line and word by word. A free, open-source lyrics provider with a keyless API.">
+  <link rel="canonical" href="https://clashgram.org/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Lastwave Lyrics">
+  <meta property="og:url" content="https://clashgram.org/">
+  <meta property="og:title" content="Lastwave Lyrics · Find the words.">
+  <meta property="og:description" content="Time-synced lyrics, line by line and word by word. Free, open source, with a keyless API.">
+  <meta property="og:image" content="https://clashgram.org/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Lastwave Lyrics: Find the words.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Lastwave Lyrics · Find the words.">
+  <meta name="twitter:description" content="Time-synced lyrics, line by line and word by word.">
+  <meta name="twitter:image" content="https://clashgram.org/og.png">
+  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="apple-touch-icon" href="/logo.png">
+  <link rel="stylesheet" href="./styles.css?v=18">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/" class="brand" data-view-link="home"><img src="/logo.png" alt="" width="24" height="24">Lastwave Lyrics</a>
+      <nav aria-label="Primary" class="nav-wrap">
+        <ul class="nav">
+          <li><a href="/" id="nav-home" data-view-link="home">Home</a></li>
+          <li><a href="/docs" id="nav-api" data-view-link="api">API</a></li>
+          <li><a href="/logs" id="nav-logs" data-view-link="logs">Logs</a></li>
+          <li><a href="/about" id="nav-about" data-view-link="about">About</a></li>
+        </ul>
+        <span class="nav-ink" id="nav-ink" aria-hidden="true"></span>
+      </nav>
+      <a class="gh-link" href="https://github.com/Clash-Projects/LastWaveLyricsAPI" target="_blank" rel="noopener noreferrer" aria-label="Source code on GitHub" title="Source code on GitHub"><svg viewBox="0 0 16 16" width="17" height="17" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg></a>
+    </div>
+  </header>
+
+  <main id="view-home" class="home">
+    <div id="home-hero" class="hero">
+      <img class="hero-logo" src="/logo.png" alt="" width="56" height="56">
+      <h1>Find the words.</h1>
+      <p>Time-synced lyrics, line by line and word by word.</p>
+    </div>
+    <search class="search-wrap">
+      <form id="search-form" action="/v1/search" method="GET" role="search">
+        <label for="search-q" class="visually-hidden">Search songs or artists</label>
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="search-q" name="q" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="suggest" placeholder="Search a song or artist" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
+          <kbd class="kbd-hint" aria-hidden="true">/</kbd>
+        </div>
+      </form>
+      <div id="suggest" class="suggest" role="listbox" aria-label="Suggestions" hidden></div>
+    </search>
+    <p id="search-meta" class="search-meta" role="status"></p>
+    <div id="search-results" class="results-list" aria-live="polite"></div>
+    <div id="search-pager" class="pager" hidden>
+      <button id="btn-prev-page" type="button" class="link-btn">Previous</button>
+      <button id="btn-next-page" type="button" class="link-btn">Next</button>
+    </div>
+  </main>
+
+  <main id="view-song" class="song" hidden>
+    <header id="track-head" class="track-head">
+      <img id="cover-img" class="cover" alt="" hidden>
+      <div class="cover cover-empty" id="cover-empty" aria-hidden="true"></div>
+      <div class="track-info">
+        <h1 id="view-title"><span class="sk-bar" style="width:12rem"></span></h1>
+        <p id="view-artist"><span class="sk-bar" style="width:8rem"></span></p>
+      </div>
+      <div class="track-tools">
+        <div class="segmented" role="radiogroup" aria-label="Lyrics format">
+          <button type="button" role="radio" id="fmt-word" data-format="word" aria-checked="false">Word</button>
+          <button type="button" role="radio" id="fmt-line" data-format="line" aria-checked="false">Line</button>
+          <button type="button" role="radio" id="fmt-plain" data-format="plain" aria-checked="false">Plain</button>
+        </div>
+        <button id="btn-copy-lyrics" type="button" class="btn">Copy</button>
+        <button id="btn-download" type="button" class="btn btn-quiet">Download</button>
+      </div>
+    </header>
+    <dl id="track-meta" class="meta" hidden></dl>
+    <div id="lyrics-stage" class="lyrics" tabindex="-1"></div>
+  </main>
+
+  <div id="view-docs" class="docs-shell" hidden>
+    <aside class="docs-sidebar" aria-label="Documentation sections">
+      <label for="docs-filter" class="visually-hidden">Filter documentation</label>
+      <div class="filter-box">
+        <input id="docs-filter" type="search" placeholder="Filter" autocomplete="off" spellcheck="false">
+        <kbd class="kbd-hint" aria-hidden="true">/</kbd>
+      </div>
+
+      <nav id="docs-sidebar-nav" class="docs-nav-groups" aria-label="API reference">
+        <div class="nav-group">
+          <div class="nav-group-title">Start</div>
+          <ul>
+            <li><a href="#doc-overview" data-doc-link>Overview</a></li>
+            <li><a href="#doc-quickstart" data-doc-link>Quickstart</a></li>
+            <li><a href="#doc-contributing" data-doc-link>Contributing</a></li>
+          </ul>
+        </div>
+        <div class="nav-group">
+          <div class="nav-group-title">Endpoints</div>
+          <ul>
+            <li><a href="#doc-get-lyrics" data-doc-link><span class="method-mini method-get">GET</span><code>/v1/lyrics</code></a></li>
+            <li><a href="#doc-search" data-doc-link><span class="method-mini method-get">GET</span><code>/v1/search</code></a></li>
+            <li><a href="#doc-track" data-doc-link><span class="method-mini method-get">GET</span><code>/v1/track/{id}</code></a></li>
+            <li><a href="#doc-batch" data-doc-link><span class="method-mini method-post">POST</span><code>/v1/batch</code></a></li>
+            <li><a href="#doc-upload" data-doc-link><span class="method-mini method-post">POST</span><code>/v1/lyrics</code></a></li>
+            <li><a href="#doc-lrclib" data-doc-link><span class="method-mini method-get">GET</span><code>/api/get</code></a></li>
+            <li><a href="#doc-health" data-doc-link><span class="method-mini method-get">GET</span><code>/health</code></a></li>
+            <li><a href="#doc-stats" data-doc-link><span class="method-mini method-get">GET</span><code>/v1/stats</code></a></li>
+          </ul>
+        </div>
+        <div class="nav-group">
+          <div class="nav-group-title">Reference</div>
+          <ul>
+            <li><a href="#doc-formats" data-doc-link>Lyrics object</a></li>
+            <li><a href="#doc-caching" data-doc-link>Compression</a></li>
+            <li><a href="#doc-errors" data-doc-link>Errors</a></li>
+          </ul>
+        </div>
+      </nav>
+    </aside>
+
+    <main id="docs-main" class="docs-content" tabindex="-1">
+      <section id="doc-overview" class="doc-section" tabindex="-1">
+        <p class="kicker">Reference</p>
+        <h1>Lyrics API</h1>
+        <p class="lead">Synced lyrics by title, artist or track ID, with line or word timing. No API key to read. Requests are rate limited; to lift the limit, email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a>. The server is open source: <a href="https://github.com/Clash-Projects/LastWaveLyricsAPI" target="_blank" rel="noopener noreferrer">view the code on GitHub</a>.</p>
+        <div class="base-url">
+          <span class="base-label">Base URL</span>
+          <code id="docs-base-url-code">https://clashgram.org</code>
+          <span class="copy-wrap">
+            <button type="button" class="copy-button" command="--copy" commandfor="docs-base-url-code" aria-label="Copy base URL">Copy</button>
+            <span class="copy-tip" role="status"></span>
+          </span>
+        </div>
+      </section>
+
+      <section id="doc-quickstart" class="doc-section" tabindex="-1">
+        <h2>Quickstart</h2>
+        <p>Send a title and artist. Add <code>duration</code> in seconds to pick the right version.</p>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-quickstart" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-quickstart" data-template="quickstart"></code></pre>
+        </div>
+      </section>
+
+      <section id="doc-contributing" class="doc-section" tabindex="-1">
+        <h2>Contributing</h2>
+        <p>Uploads need a contributor key, sent as the <code>X-Contributor-Key</code> header. To get one, email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a>. Uploads never change existing data. They go into a separate layer that is checked first.</p>
+        <ul class="rules">
+          <li><code>201</code><span>New track, saved as line or word timed.</span></li>
+          <li><code>200</code><span>Line-timed track upgraded to word timing.</span></li>
+          <li><code>409</code><span>Word-timed tracks are protected and can't be replaced.</span></li>
+        </ul>
+      </section>
+
+      <section id="doc-get-lyrics" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/v1/lyrics</code></div>
+        <h2>Get lyrics</h2>
+        <p>Returns the best match for one track.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Parameter</th><th>Type</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr><td><code>title</code></td><td>string</td><td>Song title. Use with <code>artist</code>.</td></tr>
+              <tr><td><code>artist</code></td><td>string</td><td>Primary artist.</td></tr>
+              <tr><td><code>album</code></td><td>string</td><td>Optional. Helps tell versions apart.</td></tr>
+              <tr><td><code>duration</code></td><td>number</td><td>Optional. Seconds. <code>duration_ms</code> also works.</td></tr>
+              <tr><td><code>tolerance</code></td><td>number</td><td>Optional. Allowed duration drift in seconds.</td></tr>
+              <tr><td><code>isrc</code></td><td>string</td><td>Look up by ISRC instead of title and artist.</td></tr>
+              <tr><td><code>spotify_id</code></td><td>string</td><td>Look up by Spotify track ID.</td></tr>
+              <tr><td><code>yt_id</code></td><td>string</td><td>Look up by YouTube video ID.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-get-lyrics" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-get-lyrics" data-template="get-lyrics"></code></pre>
+        </div>
+        <div class="code-card">
+          <div class="code-card-head">
+            <span class="resp-label"><span class="status-pill s2xx">200</span>Response</span>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="resp-get-lyrics" aria-label="Copy response">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="resp-get-lyrics" data-hl="json">{
+  "id": 2,
+  "title": "Wildest Dreams",
+  "artist": "Taylor Swift",
+  "album": "1989",
+  "durationMs": 220420,
+  "syncType": "word",
+  "source": "lastwave",
+  "lines": [
+    {
+      "start": 8410,
+      "end": 12200,
+      "text": "He said, \"Let's get out of this town\"",
+      "words": [
+        { "text": "He ", "start": 8410, "end": 8690 },
+        { "text": "said, ", "start": 8690, "end": 9120 }
+      ]
+    }
+  ]
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="doc-search" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/v1/search</code></div>
+        <h2>Search</h2>
+        <p>Full-text search across title, artist and album.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Parameter</th><th>Type</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr><td><code>q</code></td><td>string</td><td>Free-form query.</td></tr>
+              <tr><td><code>title</code></td><td>string</td><td>Optional. Narrow to a title.</td></tr>
+              <tr><td><code>artist</code></td><td>string</td><td>Optional. Narrow to an artist.</td></tr>
+              <tr><td><code>limit</code></td><td>integer</td><td>Optional. Results per page, up to 100.</td></tr>
+              <tr><td><code>offset</code></td><td>integer</td><td>Optional. Where to start.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-search" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-search" data-template="search"></code></pre>
+        </div>
+        <div class="code-card">
+          <div class="code-card-head">
+            <span class="resp-label"><span class="status-pill s2xx">200</span>Response</span>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="resp-search" aria-label="Copy response">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="resp-search" data-hl="json">{
+  "results": [
+    {
+      "id": 2336700,
+      "title": "Blinding Lights",
+      "artist": "The Weeknd",
+      "album": "After Hours",
+      "durationMs": 200040,
+      "syncType": "word",
+      "source": "lastwave"
+    }
+  ],
+  "limit": 20,
+  "offset": 0
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="doc-track" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/v1/track/{id}</code></div>
+        <h2>Track info</h2>
+        <p>External IDs for a track <code>id</code> taken from search or lyrics: <code>isrc</code>, <code>youtube</code> (video ID), <code>spotify</code> and <code>apple</code>, when known.</p>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-track" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-track" data-template="track"></code></pre>
+        </div>
+      </section>
+
+      <section id="doc-batch" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-post">POST</span><code class="endpoint-path">/v1/batch</code></div>
+        <h2>Batch lookup</h2>
+        <p>Resolve up to 10 tracks in one request. Misses come back as <code>null</code>.</p>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-batch" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-batch" data-template="batch"></code></pre>
+        </div>
+      </section>
+
+      <section id="doc-upload" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-post">POST</span><code class="endpoint-path">/v1/lyrics</code></div>
+        <h2>Submit lyrics</h2>
+        <p>Add a missing track, or upgrade a line-timed one to word timing. Requires the <code>X-Contributor-Key</code> header. Send <code>ttml</code>, <code>lrc</code> or <code>lines</code>.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr><td><code>title</code>, <code>artist</code></td><td>string</td><td>Required.</td></tr>
+              <tr><td><code>ttml</code> / <code>lrc</code> / <code>lines</code></td><td>string | array</td><td>One is required. TTML with word spans gives word timing.</td></tr>
+              <tr><td><code>duration</code></td><td>number</td><td>Seconds. Read from the lyrics when left out.</td></tr>
+              <tr><td><code>isrc</code>, <code>spotifyId</code>, <code>ytId</code></td><td>string</td><td>Optional IDs for direct lookup.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-upload" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-upload" data-template="upload"></code></pre>
+        </div>
+      </section>
+
+      <section id="doc-lrclib" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/api/get</code></div>
+        <h2>LRCLIB-compatible lookup</h2>
+        <p>Same lookup with LRCLIB parameter names and a <code>syncedLyrics</code> / <code>plainLyrics</code> response.</p>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-lrclib" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-lrclib" data-template="lrclib"></code></pre>
+        </div>
+      </section>
+
+      <section id="doc-health" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/health</code></div>
+        <h2>Health</h2>
+        <p>Database status and cache metrics.</p>
+        <div class="code-card">
+          <div class="code-card-head">
+            <span class="resp-label"><span class="status-pill s2xx">200</span>Response</span>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="resp-health" aria-label="Copy response">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="resp-health" data-hl="json">{
+  "status": "ok",
+  "dbOk": true,
+  "cacheHitRate": 0.94,
+  "rssBytes": 151433216
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="doc-stats" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/v1/stats</code></div>
+        <h2>Request stats</h2>
+        <p>Counters since server start and the most recent API requests, newest first. Paths only, no query strings. This feeds the Logs page.</p>
+        <div class="code-card">
+          <div class="code-card-head">
+            <span class="resp-label"><span class="status-pill s2xx">200</span>Response</span>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="resp-stats" aria-label="Copy response">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="resp-stats" data-hl="json">{
+  "totalRequests": 1280,
+  "successRequests": 1213,
+  "failedRequests": 67,
+  "uptimeSecs": 86400,
+  "recent": [
+    { "ts": 1765000000000, "method": "GET", "path": "/v1/lyrics", "status": 200, "ms": 4 }
+  ]
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="doc-formats" class="doc-section" tabindex="-1">
+        <h2>Lyrics object</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Field</th><th>Value</th><th>Meaning</th></tr></thead>
+            <tbody>
+              <tr><td><code>syncType</code></td><td><code>"word"</code> | <code>"line"</code></td><td>Word tracks include <code>words[]</code> per line.</td></tr>
+              <tr><td><code>start</code>, <code>end</code></td><td>milliseconds</td><td>Time from the start of the audio.</td></tr>
+              <tr><td><code>isBg</code>, <code>vocalist</code></td><td>bool, <code>"v1"</code> | <code>"v2"</code></td><td>Background vocals and duet parts.</td></tr>
+              <tr><td><code>romanized</code></td><td>string</td><td>Optional romanized reading of a line.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="doc-caching" class="doc-section" tabindex="-1">
+        <h2>Compression</h2>
+        <p>Send <code>Accept-Encoding: gzip</code>. Responses are served pre-compressed, which is faster and much smaller.</p>
+      </section>
+
+      <section id="doc-errors" class="doc-section" tabindex="-1">
+        <h2>Errors</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Status</th><th>When</th></tr></thead>
+            <tbody>
+              <tr><td><code>400</code></td><td>Missing title and artist or ID, invalid TTML or LRC, or more than 10 batch items.</td></tr>
+              <tr><td><code>403</code></td><td>Missing or invalid contributor key.</td></tr>
+              <tr><td><code>404</code></td><td>No lyrics found. Try search.</td></tr>
+              <tr><td><code>409</code></td><td>The track already has word timing, or a line-timed upload targets a line-timed track.</td></tr>
+              <tr><td><code>429</code></td><td>Rate limit reached. Wait for the <code>Retry-After</code> header, or email hello@clashprojects.in to lift the limit.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="toc-sticky">
+        <div class="toc-title">On this page</div>
+        <nav id="docs-toc-nav" class="toc-links" aria-label="Sections">
+          <a href="#doc-overview">Overview</a>
+          <a href="#doc-quickstart">Quickstart</a>
+          <a href="#doc-contributing">Contributing</a>
+          <a href="#doc-get-lyrics">Get lyrics</a>
+          <a href="#doc-search">Search</a>
+          <a href="#doc-track">Track info</a>
+          <a href="#doc-batch">Batch lookup</a>
+          <a href="#doc-upload">Submit lyrics</a>
+          <a href="#doc-lrclib">LRCLIB-compatible</a>
+          <a href="#doc-health">Health</a>
+          <a href="#doc-stats">Request stats</a>
+          <a href="#doc-formats">Lyrics object</a>
+          <a href="#doc-caching">Compression</a>
+          <a href="#doc-errors">Errors</a>
+        </nav>
+      </div>
+    </aside>
+  </div>
+
+  <main id="view-logs" class="logs" hidden>
+    <div class="logs-head">
+      <h1>Logs <span class="live" id="live-dot" title="Auto-refreshing every 5 s"></span></h1>
+      <div class="logs-tools">
+        <div class="segmented" role="radiogroup" aria-label="Filter requests">
+          <button type="button" role="radio" data-filter="all" aria-checked="true">All</button>
+          <button type="button" role="radio" data-filter="ok" aria-checked="false">Success</button>
+          <button type="button" role="radio" data-filter="err" aria-checked="false">Errors</button>
+        </div>
+        <label class="switch">
+          <input id="auto-refresh" type="checkbox" checked>
+          <span class="switch-track" aria-hidden="true"></span>
+          <span>Live</span>
+        </label>
+        <button id="btn-refresh-logs" type="button" class="icon-btn" aria-label="Refresh" title="Refresh"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v4h-4"/></svg></button>
+      </div>
+    </div>
+
+    <div class="metrics">
+      <div class="metric">
+        <span class="metric-label">Total requests</span>
+        <strong class="metric-value" id="m-total">–</strong>
+        <span class="metric-sub">since server start</span>
+      </div>
+      <div class="metric metric-ok">
+        <span class="metric-label">Success rate</span>
+        <strong class="metric-value" id="m-rate">–</strong>
+        <span class="metric-sub" id="m-ok-sub">successful requests</span>
+      </div>
+      <div class="metric metric-err">
+        <span class="metric-label">Failed requests</span>
+        <strong class="metric-value" id="m-failed">–</strong>
+        <span class="metric-sub">errors encountered</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Uptime</span>
+        <strong class="metric-value" id="m-uptime">–</strong>
+        <span class="metric-sub">running</span>
+      </div>
+    </div>
+
+    <div class="log-table" role="table" aria-label="Recent requests">
+      <div class="log-row log-header" role="row">
+        <span role="columnheader">Time</span>
+        <span role="columnheader">Method</span>
+        <span role="columnheader">Endpoint</span>
+        <span role="columnheader">Status</span>
+        <span role="columnheader" class="num">Latency</span>
+        <span role="columnheader" class="cell-ua">User agent</span>
+      </div>
+      <div id="log-body" class="log-body" aria-live="off">
+        <p class="placeholder">Loading…</p>
+      </div>
+    </div>
+  </main>
+
+  <main id="view-about" class="about" hidden>
+    <h1>About</h1>
+    <p class="lead">Lastwave Lyrics is a free, open-source lyrics provider with time-synced lyrics for songs from around the world.</p>
+
+    <section>
+      <h2>Line and word timing</h2>
+      <p>Every track is timed line by line. Many are timed word by word, so apps can highlight each word as it is sung.</p>
+    </section>
+    <section>
+      <h2>Open API</h2>
+      <p>No account and no key. Call the <a href="/docs" data-view-link="api">API</a> from any app, or search from the home page.</p>
+    </section>
+    <section>
+      <h2>Contributing</h2>
+      <p>Contributing needs a contributor key, issued by the admins. To request one, email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a>.</p>
+    </section>
+    <section id="source">
+      <h2>Source code</h2>
+      <p>Everything that runs this site, from the Rust API server to this page, is open source. Read it, run your own copy, or send a fix: <a href="https://github.com/Clash-Projects/LastWaveLyricsAPI" target="_blank" rel="noopener noreferrer">github.com/Clash-Projects/LastWaveLyricsAPI</a>. Licensed under the GPL-3.0.</p>
+    </section>
+
+    <section id="credits">
+      <h2>Credits</h2>
+      <p><a href="https://lrclib.net" target="_blank" rel="noopener noreferrer">LRCLIB</a> inspired this project and shares an open lyrics dataset. Word-synced lyrics come from the <a href="https://github.com/amll-dev/amll-ttml-db" target="_blank" rel="noopener noreferrer">AMLL TTML DB</a> by amll-dev. The dataset was collected and curated by Lastwave. Lyrics belong to their respective owners.</p>
+    </section>
+
+    <section id="terms">
+      <h2>Terms of use</h2>
+      <p>The API is free for everyone, on two small conditions.</p>
+      <ol class="terms">
+        <li><strong>Say who you are.</strong> Send a <code>User-Agent</code> that names your app or site, with a link and a contact email, for example <code>MyPlayer/1.2 (https://myplayer.app; me@myplayer.app)</code>. Browsers don’t let scripts change the User-Agent, so browser apps can send the same text in an <code>X-Client-ID</code> header. Heavy traffic that doesn’t identify itself may get its IP blocked.</li>
+        <li><strong>Give credit.</strong> Wherever you show our lyrics, mention Lastwave Lyrics and link to <a href="https://clashgram.org">clashgram.org</a>.</li>
+      </ol>
+      <p>To keep things fair, requests are rate limited. Need the limit lifted? Email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a> and tell us what you’re building.</p>
+    </section>
+    <section id="dumps">
+      <h2>Dumps and dataset</h2>
+      <p>The full dataset isn’t open for download right now, to keep the backend from being abused. Sorry, we’re low on compute 🥺 If you need a dump or the dataset, message <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a> and we’ll sort something out. Promise we read every mail.</p>
+    </section>
+    <section>
+      <h2>Cover art</h2>
+      <p>Your browser loads cover art directly from Apple’s public catalog. It never passes through or is stored on our servers.</p>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="./app.js?v=15" type="module"></script>
+</body>
+</html>

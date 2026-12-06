@@ -1,0 +1,799 @@
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use futures::future::join_all;
+use r2d2::Pool;
+use r2d2_sqlite::SqliteConnectionManager;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, RwLock};
+
+use shared::compress::{decompress_gzip, encode_canonical_gzip};
+
+pub const PUBLIC_SOURCE: &str = "lastwave";
+use shared::db::{
+    sanitize_fts_query, CREATE_FTS_TRIGGERS_SQL, CREATE_INDEXES_AND_FTS_SQL, CREATE_TABLES_SQL,
+    TARGET_PRAGMAS_SQL,
+};
+use shared::model::{CanonicalLyricsResponse, SearchTrackItem, SyncType};
+use shared::normalize::{dedupe_key, fuzzy_track_score, normalize_artist, normalize_title};
+
+#[derive(Debug, Clone)]
+pub struct DbTrackRow {
+    pub id: i64,
+    pub sync_level: u8,
+    pub payload_gzip: Arc<Bytes>,
+}
+
+#[derive(Debug, Clone)]
+pub enum WriteOutcome {
+    Created(DbTrackRow),
+    UpgradedWordSync(DbTrackRow),
+    RejectedAlreadyWordSynced(DbTrackRow),
+    RejectedLineExists(DbTrackRow),
+}
+
+struct ActiveWriter {
+    index: usize,
+    path: PathBuf,
+    conn: Connection,
+    next_id: i64,
+}
+
+#[derive(Clone)]
+pub struct DbPool {
+    read_pools: Arc<RwLock<Vec<Pool<SqliteConnectionManager>>>>,
+    writer: Arc<Mutex<ActiveWriter>>,
+    delta_dir: Option<PathBuf>,
+    shard_max_bytes: u64,
+    base_shard_count: usize,
+}
+
+const READ_ONLY_PRAGMAS_SQL: &str = r#"
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -8000;
+PRAGMA busy_timeout = 5000;
+PRAGMA query_only = ON;
+"#;
+
+fn open_read_pool(path: &Path, max_size: u32) -> Result<Pool<SqliteConnectionManager>> {
+    let manager = SqliteConnectionManager::file(path).with_init(|conn| {
+        conn.execute_batch(READ_ONLY_PRAGMAS_SQL)?;
+        Ok(())
+    });
+
+    Pool::builder()
+        .max_size(max_size)
+        .min_idle(Some(1))
+        .build(manager)
+        .with_context(|| format!("failed to build SQLite read pool for {path:?}"))
+}
+
+fn open_writable_db(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let conn =
+        Connection::open(path).with_context(|| format!("failed to open SQLite DB {path:?}"))?;
+    conn.execute_batch(TARGET_PRAGMAS_SQL)?;
+    conn.execute_batch(CREATE_TABLES_SQL)?;
+    conn.execute_batch(CREATE_INDEXES_AND_FTS_SQL)?;
+    conn.execute_batch(CREATE_FTS_TRIGGERS_SQL)?;
+    Ok(conn)
+}
+
+impl DbPool {
+    pub fn open(path: &Path) -> Result<Self> {
+        let writer_conn = open_writable_db(path)?;
+        let max_id: i64 =
+            writer_conn.query_row("SELECT COALESCE(MAX(id), 0) FROM tracks", [], |r| r.get(0))?;
+        let pool = open_read_pool(path, 8)?;
+
+        Ok(Self {
+            read_pools: Arc::new(RwLock::new(vec![pool])),
+            writer: Arc::new(Mutex::new(ActiveWriter {
+                index: 1,
+                path: path.to_path_buf(),
+                conn: writer_conn,
+                next_id: max_id + 1,
+            })),
+            delta_dir: None,
+            shard_max_bytes: u64::MAX,
+            base_shard_count: 0,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn open_shards(dir: &Path, shard_max_bytes: u64) -> Result<Self> {
+        Self::open_shards_with_delta(dir, &dir.join("delta"), shard_max_bytes)
+    }
+
+    pub fn open_shards_with_delta(
+        base_dir: &Path,
+        delta_dir: &Path,
+        shard_max_bytes: u64,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(base_dir)?;
+        std::fs::create_dir_all(delta_dir)?;
+
+        let base_files = list_numbered_shards(base_dir, "lyrics_")?;
+        let mut pools = Vec::with_capacity(base_files.len() + 1);
+        let mut max_id = 0i64;
+
+        for (_, path) in &base_files {
+            let pool = open_read_pool(path, 2)?;
+            {
+                let conn = pool.get()?;
+                let shard_max: i64 =
+                    conn.query_row("SELECT COALESCE(MAX(id), 0) FROM tracks", [], |r| r.get(0))?;
+                max_id = max_id.max(shard_max);
+            }
+            pools.push(pool);
+        }
+        let base_shard_count = base_files.len();
+
+        let delta_files = list_numbered_shards(delta_dir, "delta_")?;
+        for (_, path) in &delta_files {
+            let pool = open_read_pool(path, 2)?;
+            {
+                let conn = pool.get()?;
+                let shard_max: i64 =
+                    conn.query_row("SELECT COALESCE(MAX(id), 0) FROM tracks", [], |r| r.get(0))?;
+                max_id = max_id.max(shard_max);
+            }
+            pools.push(pool);
+        }
+
+        let eff_max = shard_max_bytes.max(10_000_000);
+        let (writer_idx, writer_path, writer_conn) = if delta_files.is_empty() {
+            let first_path = delta_dir.join("delta_01.db");
+            let conn = open_writable_db(&first_path)?;
+            pools.push(open_read_pool(&first_path, 4)?);
+            (1usize, first_path, conn)
+        } else {
+            let (last_idx, last_path) = delta_files.last().cloned().context("delta non-empty")?;
+            let last_len = std::fs::metadata(&last_path).map(|m| m.len()).unwrap_or(0);
+            if last_len >= eff_max {
+                let next_idx = last_idx + 1;
+                let next_path = delta_dir.join(format!("delta_{:02}.db", next_idx));
+                let conn = open_writable_db(&next_path)?;
+                pools.push(open_read_pool(&next_path, 4)?);
+                (next_idx, next_path, conn)
+            } else {
+                let conn = open_writable_db(&last_path)?;
+                (last_idx, last_path, conn)
+            }
+        };
+
+        Ok(Self {
+            read_pools: Arc::new(RwLock::new(pools)),
+            writer: Arc::new(Mutex::new(ActiveWriter {
+                index: writer_idx,
+                path: writer_path,
+                conn: writer_conn,
+                next_id: max_id + 1,
+            })),
+            delta_dir: Some(delta_dir.to_path_buf()),
+            shard_max_bytes: eff_max,
+            base_shard_count,
+        })
+    }
+
+    pub fn shard_layout(&self) -> (usize, usize) {
+        let total = self.read_pools.try_read().map(|p| p.len()).unwrap_or(0);
+        let delta = total.saturating_sub(self.base_shard_count);
+        (self.base_shard_count, delta)
+    }
+
+    pub async fn health_check(&self) -> Result<i64> {
+        let pools = self.read_pools.read().await.clone();
+        let futs = pools.into_iter().map(|pool| {
+            tokio::task::spawn_blocking(move || -> Result<i64> {
+                let conn = pool.get()?;
+                let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))?;
+                Ok(cnt)
+            })
+        });
+        let results = join_all(futs).await;
+        let mut total = 0i64;
+        for r in results {
+            total += r.context("health_check task panicked")??;
+        }
+        Ok(total)
+    }
+
+    pub async fn external_ids_for(&self, track_id: i64) -> Result<Vec<(String, String)>> {
+        let pools = self.read_pools.read().await.clone();
+        let futs = pools.into_iter().map(|pool| {
+            tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>> {
+                let conn = pool.get()?;
+                let mut stmt = conn.prepare("SELECT provider, external_id FROM external_ids WHERE track_id = ?1")?;
+                let rows = stmt
+                    .query_map(params![track_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+        });
+        let mut out = Vec::new();
+        for res in join_all(futs).await {
+            if let Ok(Ok(rows)) = res {
+                out.extend(rows);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn find_by_external_id(
+        &self,
+        provider: &str,
+        external_id: &str,
+    ) -> Result<Option<DbTrackRow>> {
+        let pools = self.read_pools.read().await.clone();
+        let futs = pools.into_iter().map(|pool| {
+            let provider = provider.to_owned();
+            let external_id = external_id.to_owned();
+            tokio::task::spawn_blocking(move || -> Result<Option<DbTrackRow>> {
+                let conn = pool.get()?;
+                let row = conn
+                    .query_row(
+                        "SELECT t.id, t.sync_level, t.payload_gzip
+                         FROM external_ids e
+                         INNER JOIN tracks t ON t.id = e.track_id
+                         WHERE e.provider = ?1 AND e.external_id = ?2
+                         LIMIT 1",
+                        params![provider, external_id],
+                        row_to_track,
+                    )
+                    .optional()?;
+                Ok(row)
+            })
+        });
+
+        let mut best: Option<DbTrackRow> = None;
+        for res in join_all(futs).await {
+            if let Ok(Ok(Some(hit))) = res {
+                let replace = best.as_ref().is_none_or(|b| hit.sync_level > b.sync_level);
+                if replace {
+                    best = Some(hit);
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    pub async fn find_by_metadata(
+        &self,
+        title: &str,
+        artist: &str,
+        duration_ms: Option<u64>,
+        tolerance_ms: u64,
+    ) -> Result<Option<DbTrackRow>> {
+        let norm_title = normalize_title(title);
+        let norm_artist = normalize_artist(artist);
+        if norm_title.is_empty() || norm_artist.is_empty() {
+            return Ok(None);
+        }
+
+        let pools = self.read_pools.read().await.clone();
+        let futs = pools.into_iter().map(|pool| {
+            let norm_title = norm_title.clone();
+            let norm_artist = norm_artist.clone();
+            let title_raw = title.to_owned();
+            let artist_raw = artist.to_owned();
+            tokio::task::spawn_blocking(move || -> Result<Option<(f64, DbTrackRow)>> {
+                let conn = pool.get()?;
+
+                if let Some(dur_ms) = duration_ms {
+                    let dkey = dedupe_key(&norm_artist, &norm_title, dur_ms);
+                    if let Some(hit) = conn
+                        .query_row(
+                            "SELECT id, sync_level, payload_gzip
+                             FROM tracks
+                             WHERE dedupe_key = ?1
+                             LIMIT 1",
+                            params![dkey],
+                            row_to_track,
+                        )
+                        .optional()?
+                    {
+                        return Ok(Some((1.0, hit)));
+                    }
+                }
+
+                if let Some(dur_ms) = duration_ms {
+                    let min_d = dur_ms.saturating_sub(tolerance_ms) as i64;
+                    let max_d = dur_ms.saturating_add(tolerance_ms) as i64;
+                    let target = dur_ms as i64;
+                    if let Some(hit) = conn
+                        .query_row(
+                            "SELECT id, sync_level, payload_gzip
+                             FROM tracks
+                             WHERE norm_artist = ?1
+                               AND norm_title = ?2
+                               AND duration_ms BETWEEN ?3 AND ?4
+                             ORDER BY sync_level DESC, ABS(duration_ms - ?5) ASC
+                             LIMIT 1",
+                            params![norm_artist, norm_title, min_d, max_d, target],
+                            row_to_track,
+                        )
+                        .optional()?
+                    {
+                        return Ok(Some((0.99, hit)));
+                    }
+                } else if let Some(hit) = conn
+                    .query_row(
+                        "SELECT id, sync_level, payload_gzip
+                         FROM tracks
+                         WHERE norm_artist = ?1 AND norm_title = ?2
+                         ORDER BY sync_level DESC
+                         LIMIT 1",
+                        params![norm_artist, norm_title],
+                        row_to_track,
+                    )
+                    .optional()?
+                {
+                    return Ok(Some((0.99, hit)));
+                }
+
+                let fts_query = sanitize_fts_query(&format!("{title_raw} {artist_raw}"));
+                if fts_query.is_empty() {
+                    return Ok(None);
+                }
+
+                let mut stmt = conn.prepare(
+                    "SELECT t.id, t.norm_title, t.norm_artist, t.duration_ms, t.sync_level, t.payload_gzip
+                     FROM tracks_fts f
+                     INNER JOIN tracks t ON t.id = f.rowid
+                     WHERE tracks_fts MATCH ?1
+                     LIMIT 15",
+                )?;
+
+                let mut rows = stmt.query(params![fts_query])?;
+                let mut best: Option<(f64, u8, i64, Vec<u8>)> = None;
+
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    let cand_title: String = r.get(1)?;
+                    let cand_artist: String = r.get(2)?;
+                    let cand_dur: i64 = r.get(3)?;
+                    let sync_level: i64 = r.get(4)?;
+
+                    if let Some(target_ms) = duration_ms {
+                        let diff = (cand_dur - target_ms as i64).unsigned_abs();
+                        if diff > tolerance_ms {
+                            continue;
+                        }
+                    }
+
+                    let score =
+                        fuzzy_track_score(&norm_artist, &norm_title, &cand_artist, &cand_title);
+                    if score < 0.85 {
+                        continue;
+                    }
+
+                    let blob: Vec<u8> = r.get(5)?;
+                    let level = sync_level.clamp(1, 2) as u8;
+                    let replace = match &best {
+                        None => true,
+                        Some((best_score, best_lvl, _, _)) => {
+                            score > *best_score + 0.02
+                                || ((score - *best_score).abs() <= 0.02 && level > *best_lvl)
+                        }
+                    };
+                    if replace {
+                        best = Some((score, level, id, blob));
+                    }
+                }
+
+                Ok(best.map(|(s, level, id, blob)| {
+                    (
+                        s,
+                        DbTrackRow {
+                            id,
+                            sync_level: level,
+                            payload_gzip: Arc::new(Bytes::from(normalize_payload_gzip(blob))),
+                        },
+                    )
+                }))
+            })
+        });
+
+        let mut overall: Option<(f64, DbTrackRow)> = None;
+        for res in join_all(futs).await {
+            if let Ok(Ok(Some((score, hit)))) = res {
+                let replace = match &overall {
+                    None => true,
+                    Some((b_score, b_hit)) => {
+                        hit.sync_level > b_hit.sync_level
+                            || (hit.sync_level == b_hit.sync_level && score > *b_score)
+                    }
+                };
+                if replace {
+                    overall = Some((score, hit));
+                }
+            }
+        }
+        Ok(overall.map(|(_, row)| row))
+    }
+
+    pub async fn search_fts(
+        &self,
+        q: Option<&str>,
+        title: Option<&str>,
+        artist: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<SearchTrackItem>> {
+        let mut parts = Vec::new();
+        if let Some(q_val) = q.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = sanitize_fts_query(q_val);
+            if !clean.is_empty() {
+                parts.push(clean);
+            }
+        }
+        if let Some(t_val) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = sanitize_fts_query(t_val);
+            if !clean.is_empty() {
+                parts.push(format!("title : ({clean})"));
+            }
+        }
+        if let Some(a_val) = artist.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = sanitize_fts_query(a_val);
+            if !clean.is_empty() {
+                parts.push(format!("artist : ({clean})"));
+            }
+        }
+
+        let match_expr = parts.join(" AND ");
+        if match_expr.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let pools = self.read_pools.read().await.clone();
+        let per_shard_limit = (limit + offset).clamp(SEARCH_CANDIDATES, 200);
+        let words: Vec<String> = [q, title, artist].into_iter().flatten().flat_map(|s| s.split_whitespace()).map(str::to_lowercase).collect();
+        let futs = pools.into_iter().map(|pool| {
+            let match_expr = match_expr.clone();
+            tokio::task::spawn_blocking(move || -> Result<Vec<SearchTrackItem>> {
+                let conn = pool.get()?;
+                let mut stmt = conn.prepare(
+                    "SELECT t.id, t.title, t.artist, t.album, t.duration_ms, t.sync_level, t.source
+                     FROM tracks_fts f
+                     INNER JOIN tracks t ON t.id = f.rowid
+                     WHERE tracks_fts MATCH ?1
+                     LIMIT ?2",
+                )?;
+
+                let items = stmt
+                    .query_map(params![match_expr, per_shard_limit as i64], |r| {
+                        let sync_level: i64 = r.get(5)?;
+                        Ok(SearchTrackItem {
+                            id: r.get(0)?,
+                            title: r.get(1)?,
+                            artist: r.get(2)?,
+                            album: r.get(3)?,
+                            duration_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                            sync_type: SyncType::from_level(sync_level),
+                            source: PUBLIC_SOURCE.to_owned(),
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+
+                Ok(items)
+            })
+        });
+
+        let mut deduped: HashMap<String, SearchTrackItem> = HashMap::new();
+        for res in join_all(futs).await {
+            if let Ok(Ok(items)) = res {
+                for item in items {
+                    let key = dedupe_key(
+                        &normalize_artist(&item.artist),
+                        &normalize_title(&item.title),
+                        item.duration_ms,
+                    );
+                    let replace = deduped
+                        .get(&key)
+                        .is_none_or(|cur| item.sync_type > cur.sync_type);
+                    if replace {
+                        deduped.insert(key, item);
+                    }
+                }
+            }
+        }
+        let mut merged: Vec<SearchTrackItem> = deduped.into_values().collect();
+        merged.sort_by_cached_key(|it| (search_rank(it, &words), std::cmp::Reverse(it.sync_type.clone()), it.id));
+        let start = (offset as usize).min(merged.len());
+        let end = (start + limit as usize).min(merged.len());
+        Ok(merged[start..end].to_vec())
+    }
+
+    async fn find_existing_for_write(
+        &self,
+        dkey: &str,
+        external_ids: &[(String, String)],
+    ) -> Result<Option<(DbTrackRow, Vec<(String, String)>)>> {
+        let pools = self.read_pools.read().await.clone();
+        let dkey_own = dkey.to_owned();
+        let ext_own = external_ids.to_vec();
+
+        let futs = pools.into_iter().map(|pool| {
+            let dkey = dkey_own.clone();
+            let exts = ext_own.clone();
+            tokio::task::spawn_blocking(move || -> Result<Option<(DbTrackRow, Vec<(String, String)>)>> {
+                let conn = pool.get()?;
+                let mut found = conn
+                    .query_row(
+                        "SELECT id, sync_level, payload_gzip FROM tracks WHERE dedupe_key = ?1 LIMIT 1",
+                        params![dkey],
+                        row_to_track,
+                    )
+                    .optional()?;
+
+                if found.is_none() {
+                    for (prov, ext_id) in &exts {
+                        if prov.is_empty() || ext_id.is_empty() {
+                            continue;
+                        }
+                        found = conn
+                            .query_row(
+                                "SELECT t.id, t.sync_level, t.payload_gzip
+                                 FROM external_ids e
+                                 INNER JOIN tracks t ON t.id = e.track_id
+                                 WHERE e.provider = ?1 AND e.external_id = ?2
+                                 LIMIT 1",
+                                params![prov, ext_id],
+                                row_to_track,
+                            )
+                            .optional()?;
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                }
+
+                let Some(row) = found else {
+                    return Ok(None);
+                };
+
+                let mut stmt = conn.prepare(
+                    "SELECT provider, external_id FROM external_ids WHERE track_id = ?1",
+                )?;
+                let carried = stmt
+                    .query_map(params![row.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+
+                Ok(Some((row, carried)))
+            })
+        });
+
+        let mut best: Option<(DbTrackRow, Vec<(String, String)>)> = None;
+        for res in join_all(futs).await {
+            if let Ok(Ok(Some((row, carried)))) = res {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(cur, _)| row.sync_level > cur.sync_level);
+                if replace {
+                    best = Some((row, carried));
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    pub async fn write_lyrics(
+        &self,
+        mut canonical: CanonicalLyricsResponse,
+        external_ids: Vec<(String, String)>,
+    ) -> Result<WriteOutcome> {
+        let norm_title = normalize_title(&canonical.title);
+        let norm_artist = normalize_artist(&canonical.artist);
+        let dkey = dedupe_key(&norm_artist, &norm_title, canonical.duration_ms);
+        let incoming_level = canonical.sync_type.level();
+
+        let writer_arc = Arc::clone(&self.writer);
+        let mut active = writer_arc.lock().await;
+
+        let existing = self.find_existing_for_write(&dkey, &external_ids).await?;
+        let (target_id, is_upgrade, all_external_ids) = match existing {
+            Some((row, carried)) => {
+                if row.sync_level >= 2 {
+                    return Ok(WriteOutcome::RejectedAlreadyWordSynced(row));
+                }
+                if incoming_level < 2 {
+                    return Ok(WriteOutcome::RejectedLineExists(row));
+                }
+                let mut merged_ext = carried;
+                for pair in external_ids {
+                    if !pair.0.is_empty() && !pair.1.is_empty() && !merged_ext.contains(&pair) {
+                        merged_ext.push(pair);
+                    }
+                }
+                (row.id, true, merged_ext)
+            }
+            None => {
+                let id = active.next_id;
+                active.next_id += 1;
+                (id, false, external_ids)
+            }
+        };
+
+        if let Some(ref dir) = self.delta_dir {
+            let cur_len = std::fs::metadata(&active.path).map(|m| m.len()).unwrap_or(0);
+            if cur_len >= self.shard_max_bytes {
+                let _ = active.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                let next_idx = active.index + 1;
+                let next_path = dir.join(format!("delta_{:02}.db", next_idx));
+                let next_conn = open_writable_db(&next_path)?;
+                let next_pool = open_read_pool(&next_path, 4)?;
+                self.read_pools.write().await.push(next_pool);
+                active.index = next_idx;
+                active.path = next_path;
+                active.conn = next_conn;
+                tracing::info!(delta_shard_index = next_idx, "rolled over to new <=1.2GB delta shard");
+            }
+        }
+
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        canonical.id = target_id;
+        canonical.source = PUBLIC_SOURCE.to_owned();
+        let payload_vec = encode_canonical_gzip(&canonical)?;
+
+        active.conn.execute(
+            "INSERT INTO tracks (
+                id, dedupe_key, title, artist, album,
+                norm_title, norm_artist, duration_ms, sync_level,
+                payload_gzip, source, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(dedupe_key) DO UPDATE SET
+                title = excluded.title,
+                artist = excluded.artist,
+                album = excluded.album,
+                norm_title = excluded.norm_title,
+                norm_artist = excluded.norm_artist,
+                duration_ms = excluded.duration_ms,
+                sync_level = excluded.sync_level,
+                payload_gzip = excluded.payload_gzip,
+                source = excluded.source,
+                updated_at = excluded.updated_at
+            WHERE excluded.sync_level > tracks.sync_level",
+            params![
+                target_id,
+                dkey,
+                canonical.title,
+                canonical.artist,
+                canonical.album,
+                norm_title,
+                norm_artist,
+                canonical.duration_ms as i64,
+                incoming_level as i64,
+                payload_vec,
+                canonical.source,
+                now_ts,
+            ],
+        )?;
+
+        let final_row = active.conn.query_row(
+            "SELECT id, sync_level, payload_gzip FROM tracks WHERE dedupe_key = ?1",
+            params![dkey],
+            row_to_track,
+        )?;
+
+        for (provider, ext_id) in all_external_ids {
+            if !provider.is_empty() && !ext_id.is_empty() {
+                active.conn.execute(
+                    "INSERT OR REPLACE INTO external_ids (track_id, provider, external_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![final_row.id, provider, ext_id],
+                )?;
+            }
+        }
+
+        if is_upgrade {
+            Ok(WriteOutcome::UpgradedWordSync(final_row))
+        } else {
+            Ok(WriteOutcome::Created(final_row))
+        }
+    }
+
+    pub async fn upsert_track(
+        &self,
+        canonical: CanonicalLyricsResponse,
+        external_ids: Vec<(String, String)>,
+    ) -> Result<DbTrackRow> {
+        match self.write_lyrics(canonical, external_ids).await? {
+            WriteOutcome::Created(row)
+            | WriteOutcome::UpgradedWordSync(row)
+            | WriteOutcome::RejectedAlreadyWordSynced(row)
+            | WriteOutcome::RejectedLineExists(row) => Ok(row),
+        }
+    }
+
+}
+
+fn list_numbered_shards(dir: &Path, prefix: &str) -> Result<Vec<(usize, PathBuf)>> {
+    let mut files: Vec<(usize, PathBuf)> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let num_str = name.strip_prefix(prefix)?.strip_suffix(".db")?;
+            let idx = num_str.parse::<usize>().ok()?;
+            Some((idx, e.path()))
+        })
+        .collect();
+    files.sort_by_key(|(idx, _)| *idx);
+    Ok(files)
+}
+
+fn normalize_payload_gzip(blob: Vec<u8>) -> Vec<u8> {
+    let Ok(raw) = decompress_gzip(&blob) else {
+        return blob;
+    };
+    let Ok(mut resp) = serde_json::from_slice::<CanonicalLyricsResponse>(&raw) else {
+        return blob;
+    };
+    if resp.source == PUBLIC_SOURCE {
+        return blob;
+    }
+    resp.source = PUBLIC_SOURCE.to_owned();
+    encode_canonical_gzip(&resp).unwrap_or(blob)
+}
+
+fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<DbTrackRow> {
+    let id: i64 = r.get(0)?;
+    let sync_level: i64 = r.get(1)?;
+    let blob: Vec<u8> = r.get(2)?;
+    Ok(DbTrackRow {
+        id,
+        sync_level: sync_level.clamp(1, 2) as u8,
+        payload_gzip: Arc::new(Bytes::from(normalize_payload_gzip(blob))),
+    })
+}
+
+const SEARCH_CANDIDATES: u32 = 60;
+
+fn search_rank(item: &SearchTrackItem, words: &[String]) -> u8 {
+    let title = item.title.to_lowercase();
+    let artist = item.artist.to_lowercase();
+    let whole = words.join(" ");
+    let both = format!("{title} {artist}");
+    let starts_word = |w: &str| both.split(|c: char| !c.is_alphanumeric() && c != '\x27').any(|tok| tok.starts_with(w));
+    let pair = |x: &str, y: &str| format!("{x} {y}") == whole;
+    if title == whole || artist == whole || pair(&title, &artist) || pair(&artist, &title) {
+        0
+    } else if title.starts_with(&whole) {
+        1
+    } else if artist.starts_with(&whole) || both.starts_with(&whole) {
+        2
+    } else if words.iter().all(|w| title.split_whitespace().any(|t| t.starts_with(w.as_str()))) {
+        3
+    } else if words.iter().all(|w| starts_word(w)) {
+        4
+    } else {
+        5
+    }
+}
+
+#[cfg(test)]
+mod search_rank_tests {
+    use super::*;
+
+    fn item(title: &str, artist: &str) -> SearchTrackItem {
+        SearchTrackItem { id: 1, title: title.into(), artist: artist.into(), album: None, duration_ms: 0, sync_type: SyncType::from_level(1), source: String::new() }
+    }
+
+    #[test]
+    fn exact_and_prefix_titles_rank_first() {
+        let w = vec!["blinding".to_string(), "lights".to_string()];
+        assert!(search_rank(&item("Blinding Lights", "The Weeknd"), &w) < search_rank(&item("Lights", "Blinding Band"), &w));
+        let w = vec!["taylor".to_string()];
+        assert!(search_rank(&item("Taylor", "X"), &w) < search_rank(&item("Love Story", "Taylor Swift"), &w));
+        let w: Vec<String> = ["coldplay", "yellow"].map(String::from).to_vec();
+        assert_eq!(search_rank(&item("Yellow", "Coldplay"), &w), 0);
+    }
+}

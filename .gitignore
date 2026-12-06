@@ -1,0 +1,9 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+.env
+.env.*
+*.pem
+contributor-keys.json

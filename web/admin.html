@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="dark">
+<title>Admin · Lastwave Lyrics</title>
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="stylesheet" href="/styles.css?v=16">
+<style>
+  .admin { max-width: 860px; margin: 0 auto; padding: 2.5rem 1.5rem 5rem; }
+  .admin h1 { margin-bottom: 0.3rem; font-size: 1.5rem; font-weight: 650; letter-spacing: -0.025em; }
+  .admin h2 { margin: 2rem 0 0.4rem; font-size: 1.05rem; font-weight: 600; }
+  .admin p, .admin li { color: var(--muted); }
+  .admin a { color: var(--text); }
+  .admin-top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-bottom: 1.25rem; }
+  .row { display: flex; gap: 0.5rem; margin: 1rem 0; }
+  .admin input, .admin select, .admin textarea { min-width: 0; padding: 0 0.8rem; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); color: var(--text); font: inherit; font-size: 0.9rem; }
+  .admin input, .admin select { height: 38px; }
+  .admin textarea { width: 100%; min-height: 260px; padding: 0.7rem 0.8rem; font-family: var(--font-mono); font-size: 0.8rem; line-height: 1.6; resize: vertical; }
+  .admin input:focus-visible, .admin select:focus-visible, .admin textarea:focus-visible { outline: none; border-color: #52525b; }
+  .row input { flex: 1; }
+  .admin .btn { height: 38px; }
+  .tabs { margin-bottom: 1.25rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0.8rem; margin-bottom: 1rem; }
+  .grid label, .field { display: flex; flex-direction: column; gap: 0.25rem; color: var(--faint); font-size: 0.7rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+  .grid input, .grid select { text-transform: none; letter-spacing: 0; font-weight: 400; }
+  .field-head { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; flex-wrap: wrap; margin-bottom: 0.4rem; }
+  .actions { display: flex; align-items: center; gap: 0.6rem; margin-top: 1rem; flex-wrap: wrap; }
+  .key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 0.6rem; align-items: center; padding: 0.6rem 0.9rem; border-top: 1px solid var(--border-soft); }
+  .key-row code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 0; background: none; padding: 0; user-select: all; }
+  .key-row small { display: block; color: var(--faint); }
+  #err { min-height: 1.4rem; color: var(--red); font-size: 0.85rem; }
+  .result { margin-top: 1rem; }
+  .result pre { margin: 0; padding: 0.8rem 1rem; overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); font-size: 0.8rem; }
+  .result.ok pre { border-color: rgba(255, 255, 255, 0.35); }
+  .result.bad pre { border-color: rgba(255, 255, 255, 0.6); }
+  .doc pre { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); margin: 0.6rem 0 1rem; }
+  .doc pre code { font-size: 0.78rem; line-height: 1.65; }
+  .admin-brand { display: flex; align-items: center; gap: 0.75rem; }
+  .admin-brand img { width: 36px; height: 36px; border-radius: 9px; }
+  .load-note { margin-top: -1rem; color: var(--faint); font-size: 0.8rem; }
+</style>
+</head>
+<body>
+<main class="admin">
+  <div class="admin-top">
+    <div class="admin-brand">
+      <img src="/logo.png" alt="" width="36" height="36">
+      <div>
+        <h1>Admin</h1>
+        <p>Contributor keys, manual track submission and submission docs.</p>
+      </div>
+    </div>
+    <button id="lock" class="btn btn-quiet" type="button" hidden>Lock</button>
+  </div>
+
+  <form id="login" class="row">
+    <input id="pw" type="password" placeholder="Admin password" autocomplete="current-password" required>
+    <button class="btn" type="submit">Unlock</button>
+  </form>
+  <p id="err" role="alert"></p>
+
+  <div id="panel" hidden>
+    <div class="segmented tabs" role="radiogroup" aria-label="Section">
+      <button type="button" role="radio" data-tab="keys" aria-checked="true">Keys</button>
+      <button type="button" role="radio" data-tab="submit" aria-checked="false">Submit track</button>
+      <button type="button" role="radio" data-tab="dbs" aria-checked="false">Databases</button>
+      <button type="button" role="radio" data-tab="load" aria-checked="false">Load</button>
+      <button type="button" role="radio" data-tab="docs" aria-checked="false">Docs</button>
+    </div>
+
+    <section id="tab-keys">
+      <p>Create a key for a contributor and send it to them. Revoke it to cut access.</p>
+      <form id="new" class="row">
+        <input id="label" placeholder="Who is this key for? (optional)" maxlength="80">
+        <input id="rate" type="number" min="1" max="100000" value="30" title="Requests per minute" aria-label="Requests per minute" style="max-width:7rem">
+        <button class="btn" type="submit">Generate key</button>
+      </form>
+      <div class="log-table" id="keys"></div>
+    </section>
+
+    <section id="tab-load" hidden>
+      <p>What the lyrics API process itself is using right now, next to the whole server. Updates every 5 seconds while this tab is open.</p>
+      <div class="metrics" style="margin-top:1rem">
+        <div class="metric"><span class="metric-label">API CPU</span><strong class="metric-value" id="l-cpu">–</strong><span class="metric-sub" id="l-cpu-sub">of one core</span></div>
+        <div class="metric"><span class="metric-label">API memory</span><strong class="metric-value" id="l-mem">–</strong><span class="metric-sub" id="l-mem-sub">resident</span></div>
+        <div class="metric"><span class="metric-label">Server CPU</span><strong class="metric-value" id="l-sys">–</strong><span class="metric-sub" id="l-sys-sub">all processes</span></div>
+        <div class="metric"><span class="metric-label">Load average</span><strong class="metric-value" id="l-load">–</strong><span class="metric-sub" id="l-load-sub">1 min</span></div>
+      </div>
+      <p class="load-note" id="l-note"></p>
+    </section>
+
+    <section id="tab-dbs" hidden>
+      <p>Every database file on the server. Shards are the main lyrics data; the delta file holds new submissions.</p>
+      <div class="log-table" id="dbs"></div>
+    </section>
+
+    <section id="tab-submit" hidden>
+      <form id="sub">
+        <div class="grid">
+          <label>Title *<input id="f-title" required></label>
+          <label>Artist *<input id="f-artist" required></label>
+          <label>Album<input id="f-album"></label>
+          <label>Duration (seconds)<input id="f-duration" type="number" step="0.001" min="0" placeholder="read from lyrics if empty"></label>
+          <label>ISRC<input id="f-isrc" placeholder="USUG11904206"></label>
+          <label>Spotify ID<input id="f-spotify"></label>
+          <label>YouTube video ID<input id="f-yt"></label>
+          <label>Source<input id="f-source" placeholder="lastwave" ></label>
+        </div>
+        <div class="field-head">
+          <div class="segmented" role="radiogroup" aria-label="Lyrics format">
+            <button type="button" role="radio" data-fmt="ttml" aria-checked="true">TTML (word timing)</button>
+            <button type="button" role="radio" data-fmt="lrc" aria-checked="false">LRC</button>
+            <button type="button" role="radio" data-fmt="lines" aria-checked="false">JSON lines</button>
+          </div>
+          <label class="btn btn-quiet" style="cursor:pointer">Load file<input id="file" type="file" accept=".ttml,.xml,.lrc,.json,.txt" hidden></label>
+        </div>
+        <textarea id="f-body" spellcheck="false" required placeholder="Paste lyrics here"></textarea>
+        <div class="actions">
+          <button class="btn" type="submit">Submit track</button>
+          <span id="sub-note" class="placeholder" style="padding:0"></span>
+        </div>
+      </form>
+      <div id="result" class="result" hidden><pre id="result-body"></pre></div>
+    </section>
+
+    <section id="tab-docs" class="doc" hidden>
+      <h2>Submitting lyrics</h2>
+      <p>Contributors send lyrics to <code>POST /v1/lyrics</code> with a contributor key from the Keys tab. The Submit track tab uses the same endpoint with the admin password instead of a key.</p>
+      <ul>
+        <li>Send the key as the <code>X-Contributor-Key</code> header. Without a valid key the server answers 403.</li>
+        <li>Body is JSON. <code>title</code> and <code>artist</code> are required, plus one of <code>ttml</code>, <code>lrc</code> or <code>lines</code>.</li>
+        <li>Requests are rate limited per IP across the API. Requests that send a contributor key use that key’s own per-minute limit (set when the key is created). Going over returns 429 with <code>Retry-After</code>.</li>
+        <li>Uploads never overwrite existing data. A line-timed track can be upgraded by a word-timed upload.</li>
+      </ul>
+
+      <h2>Request example</h2>
+      <pre><code>curl -s -X POST "https://clashgram.org/v1/lyrics" \
+  -H "Content-Type: application/json" \
+  -H "X-Contributor-Key: lw_your_key" \
+  -d '{"title":"Song","artist":"Artist","album":"Album","duration":180,
+       "isrc":"USUG11904206","ytId":"dQw4w9WgXcQ",
+       "lrc":"[00:12.00]First line\n[00:15.50]Second line"}'</code></pre>
+
+      <h2>Fields</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Field</th><th>Type</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td><code>title</code>, <code>artist</code></td><td>string</td><td>Required.</td></tr>
+          <tr><td><code>album</code></td><td>string</td><td>Optional.</td></tr>
+          <tr><td><code>duration</code> / <code>durationMs</code></td><td>number</td><td>Seconds or milliseconds. Taken from the lyrics when left out.</td></tr>
+          <tr><td><code>isrc</code>, <code>spotifyId</code>, <code>ytId</code></td><td>string</td><td>Optional IDs. They enable direct lookups and show in track info.</td></tr>
+          <tr><td><code>source</code></td><td>string</td><td>Optional label. Public responses always say <code>lastwave</code>.</td></tr>
+          <tr><td><code>ttml</code></td><td>string</td><td>TTML with word spans gives word timing.</td></tr>
+          <tr><td><code>lrc</code></td><td>string</td><td>Standard LRC, line timing.</td></tr>
+          <tr><td><code>lines</code></td><td>array</td><td>Objects with <code>start</code>, <code>text</code>, <code>isBg</code>, optional <code>end</code>, <code>romanized</code>, <code>words</code>.</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2>Lines format</h2>
+      <pre><code>[
+  { "start": 12000, "end": 15000, "text": "Hello world", "isBg": false,
+    "words": [
+      { "text": "Hello ", "start": 12000, "end": 13200 },
+      { "text": "world", "start": 13200, "end": 15000 }
+    ] }
+]</code></pre>
+      <p>All times are milliseconds. Include <code>words</code> on any line to make the track word-timed.</p>
+
+      <h2>Responses</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Status</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>201</code></td><td>Created. Body has <code>id</code> and <code>syncType</code>.</td></tr>
+          <tr><td><code>200</code></td><td>A line-timed track was upgraded to word timing.</td></tr>
+          <tr><td><code>400</code></td><td>Missing title, artist or lyrics, bad TTML or LRC, or no usable duration.</td></tr>
+          <tr><td><code>403</code></td><td>Missing or invalid contributor key.</td></tr>
+          <tr><td><code>409</code></td><td>Track already has word timing, or already has line timing and the upload is line-timed.</td></tr>
+          <tr><td><code>429</code></td><td>Rate limit reached for the IP or the key. See <code>Retry-After</code>.</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let pw = sessionStorage.getItem('lw_admin') || '';
+let fmt = 'ttml';
+
+async function call(path, body, method) {
+  const res = await fetch(path, { method: method || (body ? 'POST' : 'GET'), headers: { 'X-Admin-Password': pw, 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  return { res, data };
+}
+
+const fail = (res, data) => data.error || (res.status === 429 ? 'Too many tries. Wait a minute.' : `HTTP ${res.status}`);
+const mk = (tag, cls, text) => Object.assign(document.createElement(tag), { className: cls || '', textContent: text || '' });
+
+function row(k) {
+  const r = mk('div', 'key-row');
+  const info = document.createElement('div');
+  const small = mk('small', '', `${k.label || 'no label'} · ${k.rate || 30} req/min · ${new Date(k.created * 1000).toLocaleDateString()}`);
+  info.append(mk('code', '', k.key), small);
+  const copy = Object.assign(mk('button', 'btn btn-quiet', 'Copy'), { type: 'button' });
+  copy.onclick = async () => { await navigator.clipboard.writeText(k.key); copy.textContent = 'Copied'; setTimeout(() => (copy.textContent = 'Copy'), 1200); };
+  const del = Object.assign(mk('button', 'btn btn-quiet', 'Revoke'), { type: 'button' });
+  del.onclick = async () => { if (confirm('Revoke this key?')) { await call('/v1/admin/keys/revoke', { key: k.key }); refresh(); } };
+  r.append(info, copy, del);
+  return r;
+}
+
+async function refresh() {
+  const { res, data } = await call('/v1/admin/keys');
+  if (!res.ok) {
+    sessionStorage.removeItem('lw_admin');
+    $('login').hidden = false; $('panel').hidden = true; $('lock').hidden = true;
+    $('err').textContent = fail(res, data);
+    return;
+  }
+  sessionStorage.setItem('lw_admin', pw);
+  loadDbs();
+  $('err').textContent = '';
+  $('login').hidden = true; $('panel').hidden = false; $('lock').hidden = false;
+  const box = $('keys');
+  box.replaceChildren(...(data.keys.length ? data.keys.slice().reverse().map(row) : [mk('p', 'placeholder', 'No keys yet.')]));
+}
+
+const size = (n) => (n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : (n / 1e3).toFixed(0) + ' KB');
+async function loadDbs() {
+  const { res, data } = await call('/v1/admin/dbs');
+  if (!res.ok) { $('dbs').replaceChildren(mk('p', 'placeholder', fail(res, data))); return; }
+  const rows = data.dbs.map((d) => {
+    const r = mk('div', 'key-row');
+    const info = document.createElement('div');
+    const meta = [size(d.sizeBytes), d.tracks != null && `${d.tracks.toLocaleString()} tracks`, d.wordSynced != null && `${d.wordSynced.toLocaleString()} word-synced`, d.kind === 'delta' && 'live submissions'].filter(Boolean).join(' · ');
+    info.append(mk('code', '', d.file), mk('small', '', meta));
+    r.append(info);
+    const dl = Object.assign(mk('button', 'btn btn-quiet', 'Download'), { type: 'button' });
+    dl.onclick = async () => {
+      const { res, data } = await call('/v1/admin/dl', { file: d.file });
+      if (res.ok) location.href = data.url; else $('err').textContent = fail(res, data);
+    };
+    r.append(dl);
+    return r;
+  });
+  const shards = data.dbs.filter((d) => d.kind === 'shard');
+  $('dbs').replaceChildren(mk('p', 'placeholder', `${shards.length} shards · ${size(shards.reduce((a, d) => a + d.sizeBytes, 0))}`), ...rows);
+}
+
+$('login').addEventListener('submit', (e) => { e.preventDefault(); pw = $('pw').value; refresh(); });
+$('lock').addEventListener('click', () => { sessionStorage.removeItem('lw_admin'); pw = ''; $('pw').value = ''; $('login').hidden = false; $('panel').hidden = true; $('lock').hidden = true; });
+$('new').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const { res, data } = await call('/v1/admin/keys', { label: $('label').value, rate: Number($('rate').value) || 30 });
+  if (!res.ok) { $('err').textContent = fail(res, data); return; }
+  $('label').value = '';
+  refresh();
+});
+
+document.querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('[data-tab]').forEach((x) => x.setAttribute('aria-checked', String(x === b)));
+  for (const t of ['keys', 'submit', 'dbs', 'load', 'docs']) $(`tab-${t}`).hidden = t !== b.dataset.tab;
+  clearInterval(loadTimer);
+  if (b.dataset.tab === 'load') { loadLoad(); loadTimer = setInterval(() => { if (!document.hidden) loadLoad(); }, 5000); }
+}));
+
+let loadTimer = 0;
+const pct = (n) => `${n.toFixed(n < 10 ? 1 : 0)}%`;
+async function loadLoad() {
+  const { res, data: d } = await call('/v1/admin/load');
+  if (!res.ok) { $('l-note').textContent = fail(res, d); return; }
+  $('l-cpu').textContent = pct(d.processCpuPct);
+  $('l-cpu-sub').textContent = `${pct(d.processShareOfMachinePct)} of the whole server (${d.cores} cores)`;
+  $('l-mem').textContent = size((d.processRssKb || 0) * 1024);
+  $('l-mem-sub').textContent = d.memTotalKb ? `${pct((d.processRssKb / d.memTotalKb) * 100)} of ${size(d.memTotalKb * 1024)} RAM` : 'resident';
+  $('l-sys').textContent = pct(d.machineCpuPct);
+  $('l-sys-sub').textContent = d.memAvailableKb ? `${size(d.memAvailableKb * 1024)} RAM free` : 'all processes';
+  $('l-load').textContent = (d.loadAvg[0] ?? 0).toFixed(2);
+  $('l-load-sub').textContent = `5 min ${(d.loadAvg[1] ?? 0).toFixed(2)} · 15 min ${(d.loadAvg[2] ?? 0).toFixed(2)}`;
+  $('l-note').textContent = `${d.threads ?? '–'} threads · ${d.openFiles} open files · sampled over 0.5 s`;
+}
+
+document.querySelectorAll('[data-fmt]').forEach((b) => b.addEventListener('click', () => {
+  fmt = b.dataset.fmt;
+  document.querySelectorAll('[data-fmt]').forEach((x) => x.setAttribute('aria-checked', String(x === b)));
+}));
+
+$('file').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  $('f-body').value = await f.text();
+  const n = f.name.toLowerCase();
+  const pick = n.endsWith('.lrc') ? 'lrc' : n.endsWith('.json') ? 'lines' : 'ttml';
+  document.querySelector(`[data-fmt="${pick}"]`).click();
+  e.target.value = '';
+});
+
+$('sub').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const v = (id) => $(id).value.trim();
+  const body = { title: v('f-title'), artist: v('f-artist') };
+  for (const [k, id] of [['album', 'f-album'], ['isrc', 'f-isrc'], ['spotifyId', 'f-spotify'], ['ytId', 'f-yt'], ['source', 'f-source']]) if (v(id)) body[k] = v(id);
+  if (v('f-duration')) body.duration = Number(v('f-duration'));
+  try {
+    body[fmt] = fmt === 'lines' ? JSON.parse($('f-body').value) : $('f-body').value;
+  } catch {
+    show(false, 'The lines field is not valid JSON.');
+    return;
+  }
+  const { res, data } = await call('/v1/lyrics', body);
+  show(res.ok, `${res.status} ${res.status === 201 ? 'Created' : res.status === 200 ? 'Upgraded' : ''}\n${JSON.stringify(data, null, 2)}`);
+});
+
+function show(ok, text) {
+  $('result').hidden = false;
+  $('result').className = `result ${ok ? 'ok' : 'bad'}`;
+  $('result-body').textContent = text;
+}
+
+if (pw) refresh();
+</script>
+</body>
+</html>

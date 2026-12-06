@@ -1,0 +1,102 @@
+mod cache;
+mod config;
+mod db;
+mod edge;
+mod error;
+mod keys;
+mod limit;
+mod query;
+mod routes;
+mod state;
+mod stats;
+
+use anyhow::Context;
+use std::path::PathBuf;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::trace::TraceLayer;
+use tracing_subscriber::EnvFilter;
+
+use config::Config;
+use db::DbPool;
+use state::AppState;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .compact()
+        .init();
+
+    let cfg = Config::from_env();
+    tracing::info!(
+        bind_addr = %cfg.bind_addr,
+        db_path = ?cfg.database_path,
+        moka_max_mb = cfg.moka_max_bytes / (1024 * 1024),
+        "starting lyrics api-server"
+    );
+
+    let db = match cfg.shards_dir.as_deref() {
+        Some(dir) => {
+            let delta = cfg
+                .delta_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("./lyrics-delta"));
+            DbPool::open_shards_with_delta(dir, &delta, cfg.shard_max_bytes)?
+        }
+        None => DbPool::open(&cfg.database_path)?,
+    };
+    let state = AppState::new(cfg.clone(), db);
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let stats = state.stats.clone();
+    let limit_state = (limit::Limiter::default(), state.keys.clone());
+    let app = routes::build_router(state)
+        .layer(axum::middleware::from_fn_with_state(limit_state, limit::limit))
+        .layer(axum::middleware::from_fn(edge::headers))
+        .layer(axum::middleware::from_fn_with_state(stats, stats::track))
+        .layer(cors)
+        .layer(TraceLayer::new_for_http());
+
+    let listener = tokio::net::TcpListener::bind(&cfg.bind_addr)
+        .await
+        .with_context(|| format!("failed to bind to {}", cfg.bind_addr))?;
+
+    tracing::info!(addr = %cfg.bind_addr, "listening for HTTP requests");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("server exited with error")?;
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("shutdown signal received");
+}
