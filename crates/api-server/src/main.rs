@@ -55,6 +55,8 @@ async fn main() -> anyhow::Result<()> {
         .allow_headers(Any);
 
     let stats = state.stats.clone();
+    stats.spawn_saver();
+    let stats_on_exit = stats.clone();
     let limit_state = (limit::Limiter::default(), state.keys.clone());
     let app = routes::build_router(state)
         .layer(axum::middleware::from_fn_with_state(limit_state, limit::limit))
@@ -73,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("server exited with error")?;
+    stats_on_exit.save();
 
     Ok(())
 }

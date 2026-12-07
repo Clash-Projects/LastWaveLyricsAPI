@@ -22,11 +22,15 @@ impl AppState {
         let cache = Arc::new(LyricsCache::new(config.moka_max_bytes, config.moka_ttl_secs));
 
         let keys = Keys::load(config.keys_file.clone());
+        // Next to the delta databases, so it lives on the same persistent disk.
+        let stats = Stats::load(Some(
+            config.delta_dir.clone().unwrap_or_else(|| "./lyrics-delta".into()).join("stats.json"),
+        ));
         Self {
             config,
             db,
             cache,
-            stats: Stats::new(),
+            stats,
             keys,
         }
     }

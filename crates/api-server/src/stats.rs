@@ -2,11 +2,12 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::Json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_RECENT: usize = 200;
 
@@ -14,13 +15,15 @@ const MAX_RECENT: usize = 200;
 pub struct Stats(Arc<Inner>);
 
 struct Inner {
-    started: Instant,
+    /// Unix seconds of the first start ever; kept in the stats file so deploys don't reset uptime.
+    started_at: u64,
+    file: Option<PathBuf>,
     total: AtomicU64,
     ok: AtomicU64,
     recent: Mutex<VecDeque<LogEntry>>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LogEntry {
     pub ts: u64,
     pub method: String,
@@ -40,14 +43,70 @@ pub struct StatsSnapshot {
     pub recent: Vec<LogEntry>,
 }
 
+/// What survives a restart.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Saved {
+    started_at: u64,
+    total: u64,
+    ok: u64,
+    recent: Vec<LogEntry>,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 impl Stats {
     pub fn new() -> Self {
+        Self::load(None)
+    }
+
+    /// Counters from [file] when it exists (a deploy or restart), otherwise a fresh start.
+    pub fn load(file: Option<PathBuf>) -> Self {
+        let saved: Option<Saved> = file
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        let (started_at, total, ok, recent) = match saved {
+            Some(s) => (s.started_at, s.total, s.ok, s.recent.into_iter().take(MAX_RECENT).collect()),
+            None => (unix_now(), 0, 0, VecDeque::with_capacity(MAX_RECENT)),
+        };
         Self(Arc::new(Inner {
-            started: Instant::now(),
-            total: AtomicU64::new(0),
-            ok: AtomicU64::new(0),
-            recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT)),
+            started_at,
+            file,
+            total: AtomicU64::new(total),
+            ok: AtomicU64::new(ok.min(total)),
+            recent: Mutex::new(recent),
         }))
+    }
+
+    /// Writes the counters atomically (temp file + rename) so a crash mid-write keeps the old file.
+    pub fn save(&self) {
+        let Some(path) = self.0.file.as_deref() else { return };
+        let saved = Saved {
+            started_at: self.0.started_at,
+            total: self.0.total.load(Ordering::Relaxed),
+            ok: self.0.ok.load(Ordering::Relaxed),
+            recent: self.0.recent.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect(),
+        };
+        let tmp = path.with_extension("json.tmp");
+        let written = serde_json::to_vec(&saved).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b));
+        if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+            tracing::warn!(error = %e, path = %path.display(), "could not save stats");
+        }
+    }
+
+    /// Saves every 15 s; at most that much is lost if the process is killed hard.
+    pub fn spawn_saver(&self) {
+        let stats = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                tick.tick().await;
+                stats.save();
+            }
+        });
     }
 
     fn record(&self, entry: LogEntry) {
@@ -70,7 +129,7 @@ impl Stats {
             total_requests: total,
             success_requests: ok,
             failed_requests: total.saturating_sub(ok),
-            uptime_secs: self.0.started.elapsed().as_secs(),
+            uptime_secs: unix_now().saturating_sub(self.0.started_at),
             recent: recent.iter().cloned().collect(),
         }
     }
@@ -140,6 +199,22 @@ mod tests {
             s.record(entry(200));
         }
         assert_eq!(s.snapshot().recent.len(), MAX_RECENT);
+    }
+
+    #[test]
+    fn counters_and_start_time_survive_a_restart() {
+        let path = std::env::temp_dir().join(format!("lw-stats-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let a = Stats::load(Some(path.clone()));
+        a.record(entry(200));
+        a.record(entry(500));
+        a.save();
+        let b = Stats::load(Some(path.clone()));
+        let snap = b.snapshot();
+        assert_eq!((snap.total_requests, snap.success_requests, snap.failed_requests), (2, 1, 1));
+        assert_eq!(b.0.started_at, a.0.started_at);
+        assert_eq!(snap.recent.len(), 2);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
