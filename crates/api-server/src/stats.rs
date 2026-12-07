@@ -52,7 +52,7 @@ impl Stats {
 
     fn record(&self, entry: LogEntry) {
         self.0.total.fetch_add(1, Ordering::Relaxed);
-        if entry.status < 400 {
+        if entry.status < 400 || is_lookup_miss(&entry) {
             self.0.ok.fetch_add(1, Ordering::Relaxed);
         }
         let mut recent = self.0.recent.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,6 +74,15 @@ impl Stats {
             recent: recent.iter().cloned().collect(),
         }
     }
+}
+
+/// A 404 from a lookup is a correct answer ("not in the catalogue"), not a failure. Apps look up
+/// every song they play, so counting these as errors made the success rate track catalogue gaps.
+/// A 404 on any other path (a wrong URL) still counts as failed.
+fn is_lookup_miss(e: &LogEntry) -> bool {
+    e.status == 404
+        && e.method == "GET"
+        && (e.path == "/v1/lyrics" || e.path == "/api/get" || e.path.starts_with("/v1/track/"))
 }
 
 fn is_tracked(path: &str) -> bool {
@@ -119,7 +128,12 @@ mod tests {
         s.record(entry(404));
         s.record(entry(500));
         let snap = s.snapshot();
-        assert_eq!((snap.total_requests, snap.success_requests, snap.failed_requests), (3, 1, 2));
+        // The lookup 404 (lyrics not found) is a successful answer; the 500 is the only failure.
+        assert_eq!((snap.total_requests, snap.success_requests, snap.failed_requests), (3, 2, 1));
+        let mut typo = entry(404);
+        typo.path = "/v1/lyricz".into();
+        s.record(typo);
+        assert_eq!(s.snapshot().failed_requests, 2);
         assert_eq!(snap.recent[0].status, 500);
 
         for _ in 0..MAX_RECENT + 20 {
