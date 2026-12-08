@@ -47,6 +47,19 @@ async fn main() -> anyhow::Result<()> {
         }
         None => DbPool::open(&cfg.database_path)?,
     };
+    let dump_db = db.clone();
+    tokio::spawn(async move {
+        // Temp store -> main catalog, hourly (and once at startup).
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            every.tick().await;
+            match dump_db.dump_delta().await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(songs = n, "dumped temp store into main catalog"),
+                Err(e) => tracing::warn!(error = %e, "dumping temp store failed; will retry next hour"),
+            }
+        }
+    });
     let state = AppState::new(cfg.clone(), db);
 
     let cors = CorsLayer::new()

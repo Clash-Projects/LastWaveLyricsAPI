@@ -49,6 +49,8 @@ pub struct DbPool {
     delta_dir: Option<PathBuf>,
     shard_max_bytes: u64,
     base_shard_count: usize,
+    /// The one combined catalog, when the shards folder holds a single database: the temp store is dumped into it.
+    main_path: Option<PathBuf>,
     /// ISRCs and lyrics gathered from apps; base shards stay read-only, so ISRCs for their tracks live here.
     collect: Option<Arc<std::sync::Mutex<Connection>>>,
 }
@@ -126,6 +128,7 @@ impl DbPool {
             delta_dir: None,
             shard_max_bytes: u64::MAX,
             base_shard_count: 0,
+            main_path: None,
             collect: None,
         })
     }
@@ -147,8 +150,10 @@ impl DbPool {
         let mut pools = Vec::with_capacity(base_files.len() + 1);
         let mut max_id = 0i64;
 
+        // One combined database gets every reader; 25 shards had 2 each.
+        let base_pool_size = if base_files.len() == 1 { 8 } else { 2 };
         for (_, path) in &base_files {
-            let pool = open_read_pool(path, 2)?;
+            let pool = open_read_pool(path, base_pool_size)?;
             {
                 let conn = pool.get()?;
                 let shard_max: i64 =
@@ -203,6 +208,7 @@ impl DbPool {
             delta_dir: Some(delta_dir.to_path_buf()),
             shard_max_bytes: eff_max,
             base_shard_count,
+            main_path: (base_files.len() == 1).then(|| base_files[0].1.clone()),
             collect: Some(Arc::new(std::sync::Mutex::new(open_collect_db(&delta_dir.join("collect.db"))?))),
         })
     }
@@ -832,6 +838,44 @@ impl DbPool {
         }
     }
 
+    /// Moves everything in the temp store (the active delta database) into the main catalog and
+    /// empties it. Returns how many songs moved. Does nothing unless there is exactly one main database.
+    pub async fn dump_delta(&self) -> Result<u64> {
+        let Some(main) = self.main_path.clone() else { return Ok(0) };
+        // Held throughout, so no submission lands in the temp store mid-dump.
+        let active = self.writer.lock().await;
+        let delta = active.path.to_string_lossy().into_owned();
+        tokio::task::spawn_blocking(move || -> Result<u64> {
+            let c = Connection::open(&main).with_context(|| format!("failed to open main catalog {main:?}"))?;
+            // recursive_triggers: rows that REPLACE removes must leave the search index too.
+            c.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA recursive_triggers = ON; PRAGMA foreign_keys = OFF;")?;
+            c.execute("ATTACH DATABASE ?1 AS d", params![delta])?;
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM d.tracks", [], |r| r.get(0))?;
+            let e: i64 = c.query_row("SELECT COUNT(*) FROM d.external_ids", [], |r| r.get(0))?;
+            if n == 0 && e == 0 {
+                return Ok(0);
+            }
+            // A temp-store row is an upgrade or a new song; never let it replace a better main copy.
+            c.execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT OR REPLACE INTO main.tracks
+                     (id, dedupe_key, title, artist, album, norm_title, norm_artist, duration_ms, sync_level, payload_gzip, source, updated_at)
+                 SELECT t.id, t.dedupe_key, t.title, t.artist, t.album, t.norm_title, t.norm_artist, t.duration_ms, t.sync_level, t.payload_gzip, t.source, t.updated_at
+                 FROM d.tracks t
+                 WHERE NOT EXISTS (SELECT 1 FROM main.tracks m WHERE m.id = t.id AND m.sync_level > t.sync_level)
+                   AND NOT EXISTS (SELECT 1 FROM main.tracks m WHERE m.dedupe_key = t.dedupe_key AND m.sync_level > t.sync_level);
+                 INSERT OR REPLACE INTO main.external_ids (track_id, provider, external_id)
+                 SELECT e.track_id, e.provider, e.external_id FROM d.external_ids e
+                 WHERE EXISTS (SELECT 1 FROM main.tracks m WHERE m.id = e.track_id);
+                 COMMIT;",
+            )?;
+            // Main is committed first: a crash before this line only repeats the same merge next time.
+            c.execute_batch("BEGIN IMMEDIATE; DELETE FROM d.external_ids; DELETE FROM d.tracks; COMMIT;")?;
+            Ok(n as u64)
+        })
+        .await?
+    }
+
     pub async fn upsert_track(
         &self,
         canonical: CanonicalLyricsResponse,
@@ -926,5 +970,57 @@ mod search_rank_tests {
         assert!(search_rank(&item("Taylor", "X"), &w) < search_rank(&item("Love Story", "Taylor Swift"), &w));
         let w: Vec<String> = ["coldplay", "yellow"].map(String::from).to_vec();
         assert_eq!(search_rank(&item("Yellow", "Coldplay"), &w), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn insert(c: &Connection, id: i64, key: &str, title: &str, level: i64) {
+        c.execute(
+            "INSERT INTO tracks (id, dedupe_key, title, artist, album, norm_title, norm_artist, duration_ms, sync_level, payload_gzip, source, updated_at)
+             VALUES (?1, ?2, ?3, 'Artist', NULL, ?3, 'artist', 1000, ?4, x'00', 'test', 0)",
+            params![id, key, title, level],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dump_moves_temp_store_into_main_and_empties_it() {
+        let root = std::env::temp_dir().join(format!("lw-dump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (base, delta) = (root.join("base"), root.join("delta"));
+        std::fs::create_dir_all(&base).unwrap();
+        {
+            let main = open_writable_db(&base.join("lyrics_01.db")).unwrap();
+            insert(&main, 1, "k1", "Old Line Song", 1);
+            insert(&main, 2, "k2", "Word Song", 2);
+        }
+        let db = DbPool::open_shards_with_delta(&base, &delta, 1_200_000_000).unwrap();
+        {
+            let d = Connection::open(delta.join("delta_01.db")).unwrap();
+            insert(&d, 1, "k1", "Upgraded Song", 2); // word-sync upgrade of a main song
+            insert(&d, 2, "k2", "Downgrade Song", 1); // must not replace the better main copy
+            insert(&d, 3, "k3", "Brand New Song", 1);
+            d.execute("INSERT INTO external_ids VALUES (3, 'isrc', 'X1')", []).unwrap();
+        }
+
+        assert_eq!(db.dump_delta().await.unwrap(), 3);
+
+        let main = Connection::open(base.join("lyrics_01.db")).unwrap();
+        let rows: Vec<(i64, String, i64)> = main
+            .prepare("SELECT id, title, sync_level FROM tracks ORDER BY id").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(rows, vec![(1, "Upgraded Song".into(), 2), (2, "Word Song".into(), 2), (3, "Brand New Song".into(), 1)]);
+        let fts = |q: &str| -> i64 { main.query_row("SELECT COUNT(*) FROM tracks_fts WHERE tracks_fts MATCH ?1", params![q], |r| r.get(0)).unwrap() };
+        assert_eq!((fts("upgraded"), fts("old"), fts("brand")), (1, 0, 1));
+        let isrc: i64 = main.query_row("SELECT track_id FROM external_ids WHERE external_id = 'X1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(isrc, 3);
+        let left: i64 = Connection::open(delta.join("delta_01.db")).unwrap().query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(db.dump_delta().await.unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
