@@ -77,7 +77,7 @@ fn open_collect_db(path: &Path) -> Result<Connection> {
 
 const READ_ONLY_PRAGMAS_SQL: &str = r#"
 PRAGMA temp_store = MEMORY;
-PRAGMA cache_size = -8000;
+PRAGMA cache_size = -2000;
 PRAGMA busy_timeout = 5000;
 PRAGMA query_only = ON;
 "#;
@@ -467,7 +467,8 @@ impl DbPool {
                     return Ok(Some((0.99, hit)));
                 }
 
-                let fts_query = sanitize_fts_query(&format!("{title_raw} {artist_raw}"));
+                // Whole words only: titles here are complete, and prefix terms made a miss ~20x slower.
+                let fts_query = sanitize_fts_query(&format!("{title_raw} {artist_raw}")).replace("\"*", "\"");
                 if fts_query.is_empty() {
                     return Ok(None);
                 }

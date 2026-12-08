@@ -77,8 +77,11 @@ pub fn sanitize_fts_query(input: &str) -> String {
                 .collect();
             if clean.is_empty() {
                 None
+            } else if clean.chars().count() < 3 {
+                // A prefix on 1-2 letters ("a"*) matches nearly every row: one miss cost ~1.8 s CPU.
+                Some(format!("\"{clean}\""))
             } else {
-                Some(format!("\"{}\"*", clean.replace('"', "")))
+                Some(format!("\"{clean}\"*"))
             }
         })
         .collect::<Vec<_>>()
@@ -93,8 +96,9 @@ mod tests {
     fn sanitizes_fts5_operators() {
         assert_eq!(
             sanitize_fts_query("blinding (lights): OR NOT *"),
-            "\"blinding\"* \"lights\"* \"OR\"* \"NOT\"*"
+            "\"blinding\"* \"lights\"* \"OR\" \"NOT\"*"
         );
+        assert_eq!(sanitize_fts_query("a i love"), "\"a\" \"i\" \"love\"*");
         assert_eq!(sanitize_fts_query("   "), "");
     }
 }

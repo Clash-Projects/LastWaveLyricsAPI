@@ -12,6 +12,9 @@ pub struct CachedTrack {
 
 pub struct LyricsCache {
     inner: Cache<String, CachedTrack>,
+    /// Queries that found nothing (as lrclib does). Writes warm `inner`, which is checked first.
+    /// shortcut: another spelling of a just-added song stays "not found" up to 5 min; purge on write if that matters.
+    absent: Cache<String, ()>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -29,6 +32,10 @@ impl LyricsCache {
 
         Self {
             inner,
+            absent: Cache::builder()
+                .max_capacity(200_000)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -42,6 +49,14 @@ impl LyricsCache {
             self.misses.fetch_add(1, Ordering::Relaxed);
         }
         val
+    }
+
+    pub async fn is_absent(&self, key: &str) -> bool {
+        self.absent.get(key).await.is_some()
+    }
+
+    pub async fn mark_absent(&self, key: String) {
+        self.absent.insert(key, ()).await;
     }
 
     pub async fn insert(&self, key: String, value: CachedTrack) {
@@ -95,5 +110,14 @@ mod tests {
         assert!(c.get("meta:a|song|album1").await.is_none());
         assert!(c.get("meta:a|song").await.is_none());
         assert!(c.get("meta:b|other").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn remembers_misses() {
+        let c = LyricsCache::new(1_000_000, 3600);
+        assert!(!c.is_absent("meta:x|y").await);
+        c.mark_absent("meta:x|y".into()).await;
+        assert!(c.is_absent("meta:x|y").await);
+        assert!(!c.is_absent("meta:x|z").await);
     }
 }

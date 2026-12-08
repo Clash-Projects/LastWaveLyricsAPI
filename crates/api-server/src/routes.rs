@@ -497,6 +497,9 @@ async fn resolve_lyrics(
     if let Some(hit) = state.cache.get(&cache_key).await {
         return Ok(Some(hit));
     }
+    if state.cache.is_absent(&cache_key).await {
+        return Ok(None);
+    }
 
     if let Some(db_hit) = lookup_db_track(state, query, tolerance_ms).await? {
         let cached = CachedTrack {
@@ -507,6 +510,7 @@ async fn resolve_lyrics(
         return Ok(Some(cached));
     }
 
+    state.cache.mark_absent(cache_key).await;
     Ok(None)
 }
 
