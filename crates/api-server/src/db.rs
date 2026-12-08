@@ -871,6 +871,13 @@ impl DbPool {
             )?;
             // Main is committed first: a crash before this line only repeats the same merge next time.
             c.execute_batch("BEGIN IMMEDIATE; DELETE FROM d.external_ids; DELETE FROM d.tracks; COMMIT;")?;
+            // SQLite keeps a file's size after deletes; give the space back so the temp store looks as empty as it is.
+            if let Err(e) = c.execute_batch("VACUUM d; PRAGMA d.wal_checkpoint(TRUNCATE);") {
+                tracing::warn!(error = %e, "could not shrink the temp store");
+            }
+            if let Err(e) = refresh_manifest(&c, &main) {
+                tracing::warn!(error = %e, "could not refresh the catalog counts");
+            }
             Ok(n as u64)
         })
         .await?
@@ -889,6 +896,23 @@ impl DbPool {
         }
     }
 
+}
+
+/// Rewrites the main catalog's entry in manifest.json (what the admin Databases tab shows) with live counts.
+fn refresh_manifest(c: &Connection, main: &Path) -> Result<()> {
+    let tracks: i64 = c.query_row("SELECT COUNT(*) FROM main.tracks", [], |r| r.get(0))?;
+    let word: i64 = c.query_row("SELECT COUNT(*) FROM main.tracks WHERE sync_level >= 2", [], |r| r.get(0))?;
+    let path = main.with_file_name("manifest.json");
+    let mut m: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    let file = main.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let entry = serde_json::json!({ "file": file, "sizeBytes": std::fs::metadata(main).map(|x| x.len()).unwrap_or(0), "tracks": tracks, "wordSynced": word });
+    let mut shards: Vec<_> = m["shards"].as_array().cloned().unwrap_or_default().into_iter().filter(|s| s["file"] != file.as_str()).collect();
+    shards.insert(0, entry);
+    m["shards"] = serde_json::Value::Array(shards);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&m)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 fn list_numbered_shards(dir: &Path, prefix: &str) -> Result<Vec<(usize, PathBuf)>> {
@@ -1020,6 +1044,8 @@ mod tests {
         assert_eq!(isrc, 3);
         let left: i64 = Connection::open(delta.join("delta_01.db")).unwrap().query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(base.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!((manifest["shards"][0]["tracks"].as_i64(), manifest["shards"][0]["wordSynced"].as_i64()), (Some(3), Some(2)));
         assert_eq!(db.dump_delta().await.unwrap(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
