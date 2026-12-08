@@ -913,6 +913,7 @@ function renderMetrics() {
   const d = logs.data;
   $('m-total').textContent = d ? d.totalRequests.toLocaleString() : '–';
   $('m-failed').textContent = d ? d.failedRequests.toLocaleString() : '–';
+  $('m-latency').textContent = d && d.avgLatencyMs != null ? `${d.avgLatencyMs < 10 ? d.avgLatencyMs.toFixed(1) : Math.round(d.avgLatencyMs)} ms` : '–';
   $('m-rate').textContent = d && d.totalRequests ? `${((d.successRequests / d.totalRequests) * 100).toFixed(1)}%` : '–';
   $('m-ok-sub').textContent = d ? `${d.successRequests.toLocaleString()} successful` : 'successful requests';
   renderUptime();

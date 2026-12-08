@@ -20,6 +20,9 @@ struct Inner {
     file: Option<PathBuf>,
     total: AtomicU64,
     ok: AtomicU64,
+    /// Sum of response times and how many requests it covers (requests before this field existed aren't in it).
+    latency_ms: AtomicU64,
+    timed: AtomicU64,
     recent: Mutex<VecDeque<LogEntry>>,
 }
 
@@ -39,6 +42,7 @@ pub struct StatsSnapshot {
     pub total_requests: u64,
     pub success_requests: u64,
     pub failed_requests: u64,
+    pub avg_latency_ms: f64,
     pub uptime_secs: u64,
     pub recent: Vec<LogEntry>,
 }
@@ -50,6 +54,11 @@ struct Saved {
     started_at: u64,
     total: u64,
     ok: u64,
+    // Default 0: a stats file saved before latency existed still loads, nothing resets.
+    #[serde(default)]
+    latency_ms: u64,
+    #[serde(default)]
+    timed: u64,
     recent: Vec<LogEntry>,
 }
 
@@ -68,15 +77,17 @@ impl Stats {
             .as_deref()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok());
-        let (started_at, total, ok, recent) = match saved {
-            Some(s) => (s.started_at, s.total, s.ok, s.recent.into_iter().take(MAX_RECENT).collect()),
-            None => (unix_now(), 0, 0, VecDeque::with_capacity(MAX_RECENT)),
+        let (started_at, total, ok, latency_ms, timed, recent) = match saved {
+            Some(s) => (s.started_at, s.total, s.ok, s.latency_ms, s.timed, s.recent.into_iter().take(MAX_RECENT).collect()),
+            None => (unix_now(), 0, 0, 0, 0, VecDeque::with_capacity(MAX_RECENT)),
         };
         Self(Arc::new(Inner {
             started_at,
             file,
             total: AtomicU64::new(total),
             ok: AtomicU64::new(ok.min(total)),
+            latency_ms: AtomicU64::new(latency_ms),
+            timed: AtomicU64::new(timed),
             recent: Mutex::new(recent),
         }))
     }
@@ -88,6 +99,8 @@ impl Stats {
             started_at: self.0.started_at,
             total: self.0.total.load(Ordering::Relaxed),
             ok: self.0.ok.load(Ordering::Relaxed),
+            latency_ms: self.0.latency_ms.load(Ordering::Relaxed),
+            timed: self.0.timed.load(Ordering::Relaxed),
             recent: self.0.recent.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect(),
         };
         let tmp = path.with_extension("json.tmp");
@@ -111,6 +124,8 @@ impl Stats {
 
     fn record(&self, entry: LogEntry) {
         self.0.total.fetch_add(1, Ordering::Relaxed);
+        self.0.latency_ms.fetch_add(entry.ms, Ordering::Relaxed);
+        self.0.timed.fetch_add(1, Ordering::Relaxed);
         if entry.status < 400 || is_lookup_miss(&entry) {
             self.0.ok.fetch_add(1, Ordering::Relaxed);
         }
@@ -124,11 +139,18 @@ impl Stats {
     pub fn snapshot(&self) -> StatsSnapshot {
         let total = self.0.total.load(Ordering::Relaxed);
         let ok = self.0.ok.load(Ordering::Relaxed);
+        let timed = self.0.timed.load(Ordering::Relaxed);
+        let avg_latency_ms = if timed == 0 {
+            0.0
+        } else {
+            (self.0.latency_ms.load(Ordering::Relaxed) as f64 / timed as f64 * 10.0).round() / 10.0
+        };
         let recent = self.0.recent.lock().unwrap_or_else(|e| e.into_inner());
         StatsSnapshot {
             total_requests: total,
             success_requests: ok,
             failed_requests: total.saturating_sub(ok),
+            avg_latency_ms,
             uptime_secs: unix_now().saturating_sub(self.0.started_at),
             recent: recent.iter().cloned().collect(),
         }
@@ -194,6 +216,7 @@ mod tests {
         s.record(typo);
         assert_eq!(s.snapshot().failed_requests, 2);
         assert_eq!(snap.recent[0].status, 500);
+        assert_eq!(snap.avg_latency_ms, 1.0);
 
         for _ in 0..MAX_RECENT + 20 {
             s.record(entry(200));
@@ -214,6 +237,7 @@ mod tests {
         assert_eq!((snap.total_requests, snap.success_requests, snap.failed_requests), (2, 1, 1));
         assert_eq!(b.0.started_at, a.0.started_at);
         assert_eq!(snap.recent.len(), 2);
+        assert_eq!(snap.avg_latency_ms, 1.0);
         let _ = std::fs::remove_file(&path);
     }
 

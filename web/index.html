@@ -24,7 +24,7 @@
   <meta name="twitter:image" content="https://clashgram.org/og.png">
   <link rel="icon" type="image/png" href="/favicon.png">
   <link rel="apple-touch-icon" href="/logo.png">
-  <link rel="stylesheet" href="./styles.css?v=21">
+  <link rel="stylesheet" href="./styles.css?v=22">
 </head>
 <body>
   <header class="topbar">
@@ -428,6 +428,7 @@
   "totalRequests": 1280,
   "successRequests": 1213,
   "failedRequests": 67,
+  "avgLatencyMs": 4.2,
   "uptimeSecs": 86400,
   "recent": [
     { "ts": 1765000000000, "method": "GET", "path": "/v1/lyrics", "status": 200, "ms": 4 }
@@ -611,7 +612,7 @@
       </div>
     </div>
 
-    <div class="metrics">
+    <div class="metrics metrics-5">
       <div class="metric">
         <span class="metric-label">Total requests</span>
         <strong class="metric-value" id="m-total">–</strong>
@@ -626,6 +627,11 @@
         <span class="metric-label">Failed requests</span>
         <strong class="metric-value" id="m-failed">–</strong>
         <span class="metric-sub">errors encountered</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Avg latency</span>
+        <strong class="metric-value" id="m-latency">–</strong>
+        <span class="metric-sub">server response time</span>
       </div>
       <div class="metric">
         <span class="metric-label">Uptime</span>
@@ -697,6 +703,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="./app.js?v=17" type="module"></script>
+  <script src="./app.js?v=18" type="module"></script>
 </body>
 </html>
