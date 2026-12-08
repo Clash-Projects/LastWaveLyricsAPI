@@ -7,11 +7,12 @@ const CF: HeaderName = HeaderName::from_static("cloudflare-cdn-cache-control");
 
 fn edge_ttl(path: &str, versioned: bool) -> Option<u32> {
     match path {
-        "/v1/lyrics" | "/api/get" => Some(86_400),
+        // 1 h at the edge (was 24 h): upgrades and new lyrics show up within the hour.
+        "/v1/lyrics" | "/api/get" => Some(3_600),
         "/v1/search" => Some(3_600),
         "/logo.png" | "/favicon.png" | "/favicon.ico" | "/og.png" => Some(604_800),
         "/" | "/docs" | "/docs/" | "/logs" | "/logs/" | "/about" | "/about/" | "/song" | "/terms" | "/privacy" | "/api-terms" | "/studio" | "/studio/" => Some(300),
-        p if p.starts_with("/v1/track/") => Some(86_400),
+        p if p.starts_with("/v1/track/") => Some(300),
         p if p.ends_with(".css") || p.ends_with(".js") => Some(if versioned { 31_536_000 } else { 300 }),
         _ => None,
     }
@@ -51,8 +52,8 @@ mod tests {
 
     #[test]
     fn public_paths_cache_private_paths_do_not() {
-        assert_eq!(edge_ttl("/v1/lyrics", false), Some(86_400));
-        assert_eq!(edge_ttl("/v1/track/12", false), Some(86_400));
+        assert_eq!(edge_ttl("/v1/lyrics", false), Some(3_600));
+        assert_eq!(edge_ttl("/v1/track/12", false), Some(300));
         assert_eq!(edge_ttl("/app.js", true), Some(31_536_000));
         assert_eq!(edge_ttl("/app.js", false), Some(300));
         assert_eq!(edge_ttl("/v1/admin/keys", false), None);

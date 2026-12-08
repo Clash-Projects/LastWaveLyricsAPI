@@ -500,6 +500,7 @@ async fn resolve_lyrics(
 
     if let Some(db_hit) = lookup_db_track(state, query, tolerance_ms).await? {
         let cached = CachedTrack {
+            track_id: db_hit.id,
             payload_gzip: db_hit.payload_gzip,
         };
         state.cache.insert(cache_key, cached.clone()).await;
@@ -561,7 +562,8 @@ async fn get_lyrics(
         return Err(AppError::NotFound("lyrics not found".to_owned()));
     };
 
-    cached_response_from_track(&track, &headers, 86_400)
+    // Short browser cache: a word-sync upgrade should reach people within minutes.
+    cached_response_from_track(&track, &headers, 300)
 }
 
 /// The lyrics in a submission, in whichever of ttml, lrc or lines it came; None when it has none.
@@ -826,7 +828,9 @@ async fn admin_collect(State(state): State<AppState>, headers: HeaderMap, Query(
 }
 
 async fn warm_write_cache(state: &AppState, query: &TrackQuery, row: &DbTrackRow) {
+    state.cache.invalidate_track(row.id);
     let cached = CachedTrack {
+        track_id: row.id,
         payload_gzip: row.payload_gzip.clone(),
     };
     if let Some(meta_key) = state.build_cache_key(&TrackQuery {
@@ -1004,7 +1008,7 @@ async fn lrclib_get_compat(
         h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
         h.insert(
             header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=86400"),
+            HeaderValue::from_static("public, max-age=300"),
         );
         return Ok(resp);
     }
@@ -1019,7 +1023,7 @@ async fn lrclib_get_compat(
     h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
+        HeaderValue::from_static("public, max-age=300"),
     );
     Ok(resp)
 }
@@ -1033,7 +1037,8 @@ async fn track_info(State(state): State<AppState>, Path(id): Path<i64>) -> Resul
         }
     }
     let mut resp = Json(serde_json::json!({ "id": id, "externalIds": ids })).into_response();
-    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+    // Short: apps fill in missing ISRCs over time.
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
     Ok(resp)
 }
 
@@ -1169,7 +1174,7 @@ mod tests {
         assert_eq!(resp.headers().get("content-encoding").unwrap(), "gzip");
         assert_eq!(
             resp.headers().get("cache-control").unwrap(),
-            "public, max-age=86400"
+            "public, max-age=300"
         );
         assert!(resp.headers().get("set-cookie").is_none());
         let gz_bytes = resp.bytes().await.unwrap();

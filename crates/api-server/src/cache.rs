@@ -6,6 +6,7 @@ use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct CachedTrack {
+    pub track_id: i64,
     pub payload_gzip: Arc<Bytes>,
 }
 
@@ -23,6 +24,7 @@ impl LyricsCache {
             })
             .max_capacity(max_bytes)
             .time_to_idle(Duration::from_secs(ttl_secs))
+            .support_invalidation_closures()
             .build();
 
         Self {
@@ -46,6 +48,14 @@ impl LyricsCache {
         self.inner.insert(key, value).await;
     }
 
+    /// Drops every cached answer for [track_id], whatever query it was cached under, so a
+    /// word-sync upgrade isn't hidden behind an older line-synced copy cached for another query.
+    pub fn invalidate_track(&self, track_id: i64) {
+        if let Err(e) = self.inner.invalidate_entries_if(move |_k, v| v.track_id == track_id) {
+            tracing::warn!(error = %e, track_id, "cache invalidation failed");
+        }
+    }
+
     pub fn entry_count(&self) -> u64 {
         self.inner.entry_count()
     }
@@ -64,5 +74,26 @@ impl LyricsCache {
             (hits as f64) / (total as f64)
         };
         (hits, misses, ratio)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: i64) -> CachedTrack {
+        CachedTrack { track_id: id, payload_gzip: Arc::new(Bytes::from_static(b"x")) }
+    }
+
+    #[tokio::test]
+    async fn invalidate_track_drops_every_query_for_that_song_only() {
+        let c = LyricsCache::new(1_000_000, 3600);
+        c.insert("meta:a|song|album1".into(), track(7)).await;
+        c.insert("meta:a|song".into(), track(7)).await;
+        c.insert("meta:b|other".into(), track(8)).await;
+        c.invalidate_track(7);
+        assert!(c.get("meta:a|song|album1").await.is_none());
+        assert!(c.get("meta:a|song").await.is_none());
+        assert!(c.get("meta:b|other").await.is_some());
     }
 }
