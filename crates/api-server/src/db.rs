@@ -51,30 +51,63 @@ pub struct DbPool {
     base_shard_count: usize,
     /// The one combined catalog, when the shards folder holds a single database: the temp store is dumped into it.
     main_path: Option<PathBuf>,
-    /// ISRCs and lyrics gathered from apps; base shards stay read-only, so ISRCs for their tracks live here.
+    /// The contribution log (ISRCs and lyrics gathered from apps): a `collected` table in the temp store,
+    /// with the main catalog attached as `m`; the hourly dump moves it into the main catalog.
     collect: Option<Arc<std::sync::Mutex<Connection>>>,
 }
 
-const COLLECT_SQL: &str = r#"
-PRAGMA journal_mode = WAL;
-PRAGMA busy_timeout = 5000;
-CREATE TABLE IF NOT EXISTS collected (
-    id INTEGER PRIMARY KEY,
-    ts INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    track_id INTEGER NOT NULL,
-    isrc TEXT,
-    title TEXT NOT NULL,
-    artist TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_collected_isrc ON collected (isrc);
-CREATE INDEX IF NOT EXISTS idx_collected_track ON collected (track_id);
-"#;
+fn collect_table_sql(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.collected (
+            id INTEGER PRIMARY KEY,
+            ts INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            track_id INTEGER NOT NULL,
+            isrc TEXT,
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS {schema}.idx_collected_isrc ON collected (isrc);
+        CREATE INDEX IF NOT EXISTS {schema}.idx_collected_track ON collected (track_id);"
+    )
+}
 
-fn open_collect_db(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path).with_context(|| format!("failed to open SQLite DB {path:?}"))?;
-    conn.execute_batch(COLLECT_SQL)?;
-    Ok(conn)
+/// Opens the contribution log inside the temp store. With a main catalog, its dumped entries (the last
+/// day) and all-time totals are read through the `all_collected` / `all_totals` views. A collect.db left
+/// by older versions is imported once and renamed to collect.db.imported.
+fn open_collect(temp: &Path, main: Option<&Path>, legacy: &Path) -> Result<Connection> {
+    let c = Connection::open(temp).with_context(|| format!("failed to open SQLite DB {temp:?}"))?;
+    c.execute_batch("PRAGMA busy_timeout = 30000;")?;
+    c.execute_batch(&collect_table_sql("main"))?;
+    if legacy.exists() {
+        c.execute("ATTACH DATABASE ?1 AS old", params![legacy.to_string_lossy()])?;
+        c.execute_batch("INSERT OR IGNORE INTO main.collected SELECT * FROM old.collected; DETACH DATABASE old;")?;
+        for ext in ["", "-wal", "-shm"] {
+            let from = PathBuf::from(format!("{}{ext}", legacy.display()));
+            if from.exists() {
+                std::fs::rename(&from, format!("{}.imported{ext}", legacy.display()))?;
+            }
+        }
+        tracing::info!("imported collect.db into the temp store");
+    }
+    match main {
+        Some(main) => {
+            c.execute("ATTACH DATABASE ?1 AS m", params![main.to_string_lossy()])?;
+            c.execute_batch(&collect_table_sql("m"))?;
+            c.execute_batch(
+                "CREATE TABLE IF NOT EXISTS m.collected_totals (kind TEXT PRIMARY KEY, total INTEGER NOT NULL);
+                 CREATE TEMP VIEW all_collected AS SELECT * FROM m.collected UNION ALL SELECT * FROM main.collected;
+                 CREATE TEMP VIEW all_totals AS SELECT kind, SUM(total) AS total FROM (
+                     SELECT kind, total FROM m.collected_totals
+                     UNION ALL SELECT kind, COUNT(*) FROM main.collected GROUP BY kind) GROUP BY kind;",
+            )?;
+        }
+        None => c.execute_batch(
+            "CREATE TEMP VIEW all_collected AS SELECT * FROM main.collected;
+             CREATE TEMP VIEW all_totals AS SELECT kind, COUNT(*) AS total FROM main.collected GROUP BY kind;",
+        )?,
+    }
+    Ok(c)
 }
 
 const READ_ONLY_PRAGMAS_SQL: &str = r#"
@@ -197,6 +230,11 @@ impl DbPool {
             }
         };
 
+        let collect = open_collect(
+            &writer_path,
+            (base_files.len() == 1).then(|| base_files[0].1.as_path()),
+            &delta_dir.join("collect.db"),
+        )?;
         Ok(Self {
             read_pools: Arc::new(RwLock::new(pools)),
             writer: Arc::new(Mutex::new(ActiveWriter {
@@ -209,7 +247,7 @@ impl DbPool {
             shard_max_bytes: eff_max,
             base_shard_count,
             main_path: (base_files.len() == 1).then(|| base_files[0].1.clone()),
-            collect: Some(Arc::new(std::sync::Mutex::new(open_collect_db(&delta_dir.join("collect.db"))?))),
+            collect: Some(Arc::new(std::sync::Mutex::new(collect))),
         })
     }
 
@@ -278,7 +316,7 @@ impl DbPool {
     async fn collected_isrc_for(&self, track_id: i64) -> Result<Option<String>> {
         Ok(self
             .with_collect(move |c| {
-                c.query_row("SELECT isrc FROM collected WHERE track_id = ?1 AND isrc IS NOT NULL LIMIT 1", params![track_id], |r| r.get(0))
+                c.query_row("SELECT isrc FROM all_collected WHERE track_id = ?1 AND isrc IS NOT NULL LIMIT 1", params![track_id], |r| r.get(0))
                     .optional()
             })
             .await?
@@ -289,7 +327,9 @@ impl DbPool {
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
         self.with_collect(move |c| {
             c.execute(
-                "INSERT INTO collected (ts, kind, track_id, isrc, title, artist) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                // Ids continue past the dumped entries, so paging by id works across both tables.
+                "INSERT INTO main.collected (id, ts, kind, track_id, isrc, title, artist)
+                 VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM all_collected), ?1, ?2, ?3, ?4, ?5, ?6)",
                 params![ts, kind, track_id, isrc, title, artist],
             )
         })
@@ -303,14 +343,17 @@ impl DbPool {
         let v = self
             .with_collect(move |c| {
                 let mut totals = serde_json::Map::new();
-                let mut stmt = c.prepare("SELECT kind, COUNT(*), SUM(ts >= strftime('%s','now') - 86400) FROM collected GROUP BY kind")?;
+                let mut stmt = c.prepare(
+                    "SELECT t.kind, t.total, (SELECT COUNT(*) FROM all_collected a WHERE a.kind = t.kind AND a.ts >= strftime('%s','now') - 86400)
+                     FROM all_totals t",
+                )?;
                 for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?)))? {
                     let (kind, all, day) = row?;
                     totals.insert(kind, serde_json::json!({ "total": all, "last24h": day.unwrap_or(0) }));
                 }
                 let like = q.map(|q| format!("%{}%", q.replace('!', "!!").replace('%', "!%").replace('_', "!_")));
                 let mut stmt = c.prepare(
-                    "SELECT id, ts, kind, track_id, isrc, title, artist FROM collected
+                    "SELECT id, ts, kind, track_id, isrc, title, artist FROM all_collected
                      WHERE (?1 IS NULL OR kind = ?1)
                        AND (?2 IS NULL OR title LIKE ?2 ESCAPE '!' OR artist LIKE ?2 ESCAPE '!' OR isrc LIKE ?2 ESCAPE '!')
                        AND (?3 IS NULL OR id < ?3)
@@ -387,7 +430,7 @@ impl DbPool {
             let isrc = external_id.to_ascii_uppercase();
             let collected = self
                 .with_collect(move |c| {
-                    c.query_row("SELECT track_id FROM collected WHERE isrc = ?1 LIMIT 1", params![isrc], |r| r.get::<_, i64>(0))
+                    c.query_row("SELECT track_id FROM all_collected WHERE isrc = ?1 LIMIT 1", params![isrc], |r| r.get::<_, i64>(0))
                         .optional()
                 })
                 .await?
@@ -846,13 +889,16 @@ impl DbPool {
         let active = self.writer.lock().await;
         let delta = active.path.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || -> Result<u64> {
-            let c = Connection::open(&main).with_context(|| format!("failed to open main catalog {main:?}"))?;
+            let mut c = Connection::open(&main).with_context(|| format!("failed to open main catalog {main:?}"))?;
             // recursive_triggers: rows that REPLACE removes must leave the search index too.
             c.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA recursive_triggers = ON; PRAGMA foreign_keys = OFF;")?;
             c.execute("ATTACH DATABASE ?1 AS d", params![delta])?;
             let n: i64 = c.query_row("SELECT COUNT(*) FROM d.tracks", [], |r| r.get(0))?;
             let e: i64 = c.query_row("SELECT COUNT(*) FROM d.external_ids", [], |r| r.get(0))?;
-            if n == 0 && e == 0 {
+            let has_log: bool = c.query_row("SELECT COUNT(*) FROM d.sqlite_master WHERE name = 'collected'", [], |r| r.get::<_, i64>(0))? > 0;
+            // Entries logged while this runs get a higher id and wait for the next dump.
+            let log_max: Option<i64> = if has_log { c.query_row("SELECT MAX(id) FROM d.collected", [], |r| r.get(0))? } else { None };
+            if n == 0 && e == 0 && log_max.is_none() {
                 return Ok(0);
             }
             // A temp-store row is an upgrade or a new song; never let it replace a better main copy.
@@ -869,6 +915,28 @@ impl DbPool {
                  WHERE EXISTS (SELECT 1 FROM main.tracks m WHERE m.id = e.track_id);
                  COMMIT;",
             )?;
+            if let Some(max) = log_max {
+                c.execute_batch(&collect_table_sql("main"))?;
+                c.execute_batch("CREATE TABLE IF NOT EXISTS main.collected_totals (kind TEXT PRIMARY KEY, total INTEGER NOT NULL);")?;
+                let tx = c.transaction()?;
+                // Collected ISRCs become permanent ISRCs of their songs: the log itself keeps only a day.
+                tx.execute(
+                    "INSERT OR IGNORE INTO main.external_ids (track_id, provider, external_id)
+                     SELECT c.track_id, 'isrc', c.isrc FROM d.collected c
+                     WHERE c.id <= ?1 AND c.isrc IS NOT NULL AND EXISTS (SELECT 1 FROM main.tracks t WHERE t.id = c.track_id)",
+                    params![max],
+                )?;
+                tx.execute("INSERT OR IGNORE INTO main.collected SELECT * FROM d.collected WHERE id <= ?1", params![max])?;
+                tx.execute(
+                    "INSERT INTO main.collected_totals (kind, total)
+                     SELECT kind, COUNT(*) FROM d.collected WHERE id <= ?1 GROUP BY kind
+                     ON CONFLICT(kind) DO UPDATE SET total = total + excluded.total",
+                    params![max],
+                )?;
+                tx.execute("DELETE FROM main.collected WHERE ts < strftime('%s','now') - 86400", [])?;
+                tx.commit()?;
+                c.execute("DELETE FROM d.collected WHERE id <= ?1", params![max])?;
+            }
             // Main is committed first: a crash before this line only repeats the same merge next time.
             c.execute_batch("BEGIN IMMEDIATE; DELETE FROM d.external_ids; DELETE FROM d.tracks; COMMIT;")?;
             // SQLite keeps a file's size after deletes; give the space back so the temp store looks as empty as it is.
@@ -1021,7 +1089,16 @@ mod tests {
             insert(&main, 1, "k1", "Old Line Song", 1);
             insert(&main, 2, "k2", "Word Song", 2);
         }
+        // An old-style collect.db with one entry from two days ago.
+        std::fs::create_dir_all(&delta).unwrap();
+        {
+            let old = Connection::open(delta.join("collect.db")).unwrap();
+            old.execute_batch(&collect_table_sql("main")).unwrap();
+            old.execute("INSERT INTO collected VALUES (1, strftime('%s','now') - 172800, 'lyrics', 3, NULL, 'Brand New Song', 'Artist')", []).unwrap();
+        }
         let db = DbPool::open_shards_with_delta(&base, &delta, 1_200_000_000).unwrap();
+        assert!(!delta.join("collect.db").exists() && delta.join("collect.db.imported").exists());
+        db.record_collected("isrc", 1, Some("ISRCA".into()), "Upgraded Song".into(), "Artist".into()).await.unwrap();
         {
             let d = Connection::open(delta.join("delta_01.db")).unwrap();
             insert(&d, 1, "k1", "Upgraded Song", 2); // word-sync upgrade of a main song
@@ -1046,6 +1123,18 @@ mod tests {
         assert_eq!(left, 0);
         let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(base.join("manifest.json")).unwrap()).unwrap();
         assert_eq!((manifest["shards"][0]["tracks"].as_i64(), manifest["shards"][0]["wordSynced"].as_i64()), (Some(3), Some(2)));
+        // The log: the ISRC is now permanent, the two-day-old entry is trimmed, totals stay all-time.
+        let isrc_track: i64 = main.query_row("SELECT track_id FROM external_ids WHERE external_id = 'ISRCA'", [], |r| r.get(0)).unwrap();
+        assert_eq!(isrc_track, 1);
+        let kept: Vec<i64> = main.prepare("SELECT id FROM collected").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(kept, vec![2]);
+        let summary = db.collected_summary(None, None, None).await.unwrap();
+        assert_eq!((summary["totals"]["isrc"]["total"].as_i64(), summary["totals"]["lyrics"]["total"].as_i64()), (Some(1), Some(1)));
+        assert_eq!(summary["totals"]["lyrics"]["last24h"].as_i64(), Some(0));
+        assert_eq!(summary["recent"].as_array().map(|a| a.len()), Some(1));
+        db.record_collected("isrc", 3, Some("ISRCB".into()), "Brand New Song".into(), "Artist".into()).await.unwrap();
+        let next = db.collected_summary(None, None, None).await.unwrap();
+        assert_eq!(next["recent"][0]["id"].as_i64(), Some(3));
         assert_eq!(db.dump_delta().await.unwrap(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
