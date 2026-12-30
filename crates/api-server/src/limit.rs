@@ -42,13 +42,10 @@ pub async fn limit(State((limiter, keys)): State<(Limiter, crate::keys::Keys)>, 
     let path = req.uri().path();
     let limited = (path.starts_with("/v1/") || path.starts_with("/api/")) && path != "/v1/stats";
     if limited {
-        let key = req.headers().get("x-contributor-key").and_then(|v| v.to_str().ok()).map(str::trim).unwrap_or("");
-        let (bucket, max) = match keys.rate_of(key) {
-            Some(rate) => (format!("key:{key}"), rate),
-            None => (client_ip(&req), MAX_PER_WINDOW),
-        };
+        let _ = &keys;
+        let (bucket, max) = (client_ip(&req), MAX_PER_WINDOW);
         if let Some(wait) = limiter.check(&bucket, max) {
-            let mut resp = (StatusCode::TOO_MANY_REQUESTS, r#"{"error":"rate limit reached: slow down, or email hello@clashprojects.in to lift the limit"}"#.to_owned()).into_response();
+            let mut resp = (StatusCode::TOO_MANY_REQUESTS, r#"{"error":"rate limit reached: slow down, or use Proof-of-Work publishing via /api/request-challenge"}"#.to_owned()).into_response();
             resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
             return resp;

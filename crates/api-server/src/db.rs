@@ -120,6 +120,10 @@ PRAGMA query_only = ON;
 fn open_read_pool(path: &Path, max_size: u32) -> Result<Pool<SqliteConnectionManager>> {
     let manager = SqliteConnectionManager::file(path).with_init(|conn| {
         conn.execute_batch(READ_ONLY_PRAGMAS_SQL)?;
+        let mmap: u64 = std::env::var("MMAP_SIZE_BYTES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(268_435_456);
+        if mmap > 0 {
+            let _ = conn.execute_batch(&format!("PRAGMA mmap_size = {mmap};"));
+        }
         Ok(())
     });
 

@@ -5,6 +5,8 @@ use crate::config::Config;
 use crate::db::DbPool;
 use crate::query::TrackQuery;
 use crate::keys::Keys;
+use crate::pow::PowManager;
+use crate::search_index::SearchIndex;
 use crate::stats::Stats;
 use shared::normalize::{dedupe_key, normalize_artist, normalize_title};
 
@@ -15,6 +17,8 @@ pub struct AppState {
     pub cache: Arc<LyricsCache>,
     pub stats: Stats,
     pub keys: Keys,
+    pub pow: PowManager,
+    pub search: Option<SearchIndex>,
 }
 
 impl AppState {
@@ -22,6 +26,11 @@ impl AppState {
         let cache = Arc::new(LyricsCache::new(config.moka_max_bytes, config.moka_ttl_secs));
 
         let keys = Keys::load(config.keys_file.clone());
+        let pow = PowManager::new(&config.pow_target);
+        let search = config.tantivy_dir.as_deref().and_then(|d| match SearchIndex::open_or_create(d, 25_000_000) {
+            Ok(idx) => { tracing::info!(dir = ?d, "opened Tantivy metadata index"); Some(idx) }
+            Err(e) => { tracing::warn!(error = %e, dir = ?d, "failed to open Tantivy index; falling back to SQLite FTS5"); None }
+        });
         // Next to the delta databases, so it lives on the same persistent disk.
         let stats = Stats::load(Some(
             config.delta_dir.clone().unwrap_or_else(|| "./lyrics-delta".into()).join("stats.json"),
@@ -32,6 +41,8 @@ impl AppState {
             cache,
             stats,
             keys,
+            pow,
+            search,
         }
     }
 
