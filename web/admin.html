@@ -50,7 +50,7 @@
       <img src="/logo.png" alt="" width="36" height="36">
       <div>
         <h1>Admin</h1>
-        <p>Contributor keys, manual track submission and submission docs.</p>
+        <p>Manual track submission, databases, load, collected stats and updated PoW docs.</p>
       </div>
     </div>
     <button id="lock" class="btn btn-quiet" type="button" hidden>Lock</button>
@@ -150,18 +150,18 @@
 
     <section id="tab-docs" class="doc" hidden>
       <h2>Submitting lyrics</h2>
-      <p>Contributors send lyrics to <code>POST /v1/lyrics</code> with a contributor key from the Keys tab. The Submit track tab uses the same endpoint with the admin password instead of a key.</p>
+      <p>Manual contributor keys are disabled on write and rate-limit paths. There are two public push methods, plus admin submission (which uses <code>X-Admin-Password</code>):</p>
       <ul>
-        <li>Send the key as the <code>X-Contributor-Key</code> header. Without a valid key the server answers 403.</li>
-        <li>Body is JSON. <code>title</code> and <code>artist</code> are required, plus one of <code>ttml</code>, <code>lrc</code> or <code>lines</code>.</li>
-        <li>Requests are rate limited per IP across the API. Requests that send a contributor key use that key’s own per-minute limit (set when the key is created). Going over returns 429 with <code>Retry-After</code>.</li>
-        <li>Uploads never overwrite existing data. A line-timed track can be upgraded by a word-timed upload.</li>
+        <li><strong>PoW publishing:</strong> Request a single-use challenge from <code>POST /api/request-challenge</code>, solve <code>SHA256(prefix + nonce) &lt; target</code>, and send <code>X-Publish-Token: prefix:nonce</code> to <code>POST /v1/lyrics</code> or <code>POST /api/publish</code>. Without a valid token (or admin password) the server answers 403.</li>
+        <li><strong>Client push:</strong> Apps can push missing ISRCs, missing synced songs, or word-sync upgrades directly to <code>POST /v1/collect</code> (IP-rate-limited, upgrade-only).</li>
+        <li>All public/PoW writes validate at least 2 lines, max 2000 lines, monotonic timestamps, and timestamps within duration + 30s.</li>
+        <li>Uploads never downgrade existing data. A line-timed track can be upgraded by a word-timed upload.</li>
       </ul>
 
-      <h2>Request example</h2>
+      <h2>Request example (PoW)</h2>
       <pre><code>curl -s -X POST "https://clashgram.org/v1/lyrics" \
   -H "Content-Type: application/json" \
-  -H "X-Contributor-Key: lw_your_key" \
+  -H "X-Publish-Token: PREFIX:NONCE" \
   -d '{"title":"Song","artist":"Artist","album":"Album","duration":180,
        "isrc":"USUG11904206","ytId":"dQw4w9WgXcQ",
        "lrc":"[00:12.00]First line\n[00:15.50]Second line"}'</code></pre>
@@ -198,7 +198,7 @@
           <tr><td><code>201</code></td><td>Created. Body has <code>id</code> and <code>syncType</code>.</td></tr>
           <tr><td><code>200</code></td><td>A line-timed track was upgraded to word timing.</td></tr>
           <tr><td><code>400</code></td><td>Missing title, artist or lyrics, bad TTML or LRC, or no usable duration.</td></tr>
-          <tr><td><code>403</code></td><td>Missing or invalid contributor key.</td></tr>
+          <tr><td><code>403</code></td><td>Missing, expired, replayed, or invalid <code>X-Publish-Token</code> (or wrong admin password).</td></tr>
           <tr><td><code>409</code></td><td>Track already has word timing, or already has line timing and the upload is line-timed.</td></tr>
           <tr><td><code>429</code></td><td>Rate limit reached for the IP or the key. See <code>Retry-After</code>.</td></tr>
         </tbody>

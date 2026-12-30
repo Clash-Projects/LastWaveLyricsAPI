@@ -247,12 +247,36 @@ function buildSnippets(base) {
       js: `const res = await fetch("${base}/v1/batch", {\n  method: "POST",\n  headers: { "Content-Type": "application/json" },\n  body: JSON.stringify([\n    { key: "a", title: "Wildest Dreams", artist: "Taylor Swift" },\n  ]),\n});\nconst { results } = await res.json();`,
     },
     upload: {
-      curl: `curl -s -X POST "${base}/v1/lyrics" \\\n  -H "Content-Type: application/json" \\\n  -H "X-Contributor-Key: YOUR_KEY" \\\n  -d '{"title":"Song","artist":"Artist","duration":180,"ttml":"<tt>…</tt>"}'`,
-      js: `const res = await fetch("${base}/v1/lyrics", {\n  method: "POST",\n  headers: { "Content-Type": "application/json", "X-Contributor-Key": "YOUR_KEY" },\n  body: JSON.stringify({\n    title: "Song",\n    artist: "Artist",\n    duration: 180,\n    ttml: "<tt>…</tt>",\n  }),\n});`,
+      curl: `curl -s -X POST "${base}/v1/lyrics" \\\n  -H "Content-Type: application/json" \\\n  -H "X-Publish-Token: PREFIX:NONCE" \\\n  -d '{"title":"Song","artist":"Artist","duration":180,"ttml":"<tt>…</tt>"}'`,
+      js: `const res = await fetch("${base}/v1/lyrics", {\n  method: "POST",\n  headers: { "Content-Type": "application/json", "X-Publish-Token": "PREFIX:NONCE" },\n  body: JSON.stringify({\n    title: "Song",\n    artist: "Artist",\n    duration: 180,\n    ttml: "<tt>…</tt>",\n  }),\n});`,
+    },
+    collect: {
+      curl: `curl -s -X POST "${base}/v1/collect" \\\n  -H "Content-Type: application/json" \\\n  -d '{"title":"Song","artist":"Artist","duration":180,"isrc":"USUG11904206","lrc":"[00:05.00]Line one\\n[00:09.00]Line two"}'`,
+      js: `const res = await fetch("${base}/v1/collect", {\n  method: "POST",\n  headers: { "Content-Type": "application/json" },\n  body: JSON.stringify({\n    title: "Song",\n    artist: "Artist",\n    duration: 180,\n    isrc: "USUG11904206",\n    lrc: "[00:05.00]Line one\\n[00:09.00]Line two",\n  }),\n});`,
+    },
+    challenge: {
+      curl: `curl -s -X POST "${base}/api/request-challenge"`,
+      js: `const { prefix, target } = await (\n  await fetch("${base}/api/request-challenge", { method: "POST" })\n).json();`,
+    },
+    publish: {
+      curl: `curl -s -X POST "${base}/api/publish" \\\n  -H "Content-Type: application/json" \\\n  -H "X-Publish-Token: PREFIX:NONCE" \\\n  -d '{"trackName":"Song","artistName":"Artist","duration":180,"syncedLyrics":"[00:05.00]Line one\\n[00:09.00]Line two"}'`,
+      js: `const res = await fetch("${base}/api/publish", {\n  method: "POST",\n  headers: { "Content-Type": "application/json", "X-Publish-Token": "PREFIX:NONCE" },\n  body: JSON.stringify({\n    trackName: "Song",\n    artistName: "Artist",\n    duration: 180,\n    syncedLyrics: "[00:05.00]Line one\\n[00:09.00]Line two",\n  }),\n});`,
     },
     lrclib: {
       curl: `curl -s "${base}/api/get?track_name=Blinding+Lights&artist_name=The+Weeknd&duration=200"`,
       js: `const res = await fetch(\n  "${base}/api/get?track_name=Blinding+Lights&artist_name=The+Weeknd&duration=200"\n);\nconst { syncedLyrics } = await res.json();`,
+    },
+    'lrclib-id': {
+      curl: `curl -s --compressed "${base}/api/get/2"`,
+      js: `const track = await (await fetch("${base}/api/get/2")).json();`,
+    },
+    'lrclib-search': {
+      curl: `curl -s "${base}/api/search?q=blinding+lights"`,
+      js: `const items = await (await fetch("${base}/api/search?q=blinding+lights")).json();`,
+    },
+    'lrclib-v2-search': {
+      curl: `curl -s "${base}/api/v2/search?q=blinding+lights"`,
+      js: `const items = await (await fetch("${base}/api/v2/search?q=blinding+lights")).json();`,
     },
   };
 }
@@ -303,6 +327,9 @@ const TRY = {
   search: { path: '/v1/search', fields: [['q', 'blinding lights'], ['limit', '5'], ['offset', '']] },
   track: { path: '/v1/track/{id}', fields: [['id', '2']] },
   lrclib: { path: '/api/get', fields: [['track_name', 'Blinding Lights'], ['artist_name', 'The Weeknd'], ['duration', '']] },
+  'lrclib-id': { path: '/api/get/{id}', fields: [['id', '2']] },
+  'lrclib-search': { path: '/api/search', fields: [['q', 'blinding lights']] },
+  'lrclib-v2-search': { path: '/api/v2/search', fields: [['q', 'blinding lights']] },
   health: { path: '/health', fields: [] },
 };
 

@@ -14,6 +14,9 @@ pub struct Config {
     pub contributor_keys: Vec<String>,
     pub admin_password: Option<String>,
     pub keys_file: PathBuf,
+    pub pow_target: String,
+    pub mmap_size_bytes: u64,
+    pub tantivy_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -32,6 +35,9 @@ impl Config {
             contributor_keys: env_str("CONTRIBUTOR_KEYS", "").split(',').map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()).collect(),
             admin_password: env_opt("ADMIN_PASSWORD"),
             keys_file: PathBuf::from(env_str("KEYS_FILE", "./contributor-keys.json")),
+            pow_target: env_str("POW_TARGET", crate::pow::DEFAULT_POW_TARGET),
+            mmap_size_bytes: env_u64("MMAP_SIZE_BYTES", 268_435_456),
+            tantivy_dir: env_opt("TANTIVY_DIR").map(PathBuf::from),
         }
     }
 }

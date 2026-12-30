@@ -65,6 +65,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/search", get(search_tracks))
         .route("/v1/batch", post(batch_lyrics))
         .route("/api/get", get(lrclib_get_compat))
+        .route("/api/get/{id}", get(lrclib_get_by_id))
+        .route("/api/search", get(lrclib_search))
+        .route("/api/v2/search", get(lrclib_v2_search))
+        .route("/api/request-challenge", post(request_pow_challenge))
+        .route("/api/publish", post(lrclib_publish))
         .route("/health", get(health))
         .route("/v1/stats", get(stats_route))
         .route("/v1/track/{id}", get(track_info))
@@ -610,12 +615,16 @@ async fn submit_lyrics(
     headers: HeaderMap,
     Json(req): Json<SubmitLyricsRequest>,
 ) -> Result<Response, AppError> {
-    let key = headers.get("x-contributor-key").and_then(|v| v.to_str().ok()).unwrap_or("").trim();
-    let key_ok = !key.is_empty() && (state.keys.contains(key) || state.config.contributor_keys.iter().any(|k| k == key));
-    if !key_ok && !admin_ok(&state, &headers) {
+    let is_admin = admin_ok(&state, &headers);
+    let pow_token = headers
+        .get("x-publish-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    if !is_admin && !state.pow.verify_and_consume(pow_token) {
         return Ok((
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "a contributor key is required: email hello@clashprojects.in"})),
+            Json(serde_json::json!({"error": "valid X-Publish-Token proof-of-work header required: request a challenge at POST /api/request-challenge"})),
         )
             .into_response());
     }
@@ -638,6 +647,10 @@ async fn submit_lyrics(
         .or_else(|| lines.last().map(|l| l.end.unwrap_or(l.start)))
         .filter(|d| *d > 0)
         .ok_or_else(|| AppError::BadRequest("positive duration or durationMs is required".to_owned()))?;
+
+    if !is_admin {
+        validate_lines_quality(&lines, duration_ms)?;
+    }
 
     let album = req
         .album
@@ -772,6 +785,7 @@ async fn collect(State(state): State<AppState>, Json(req): Json<SubmitLyricsRequ
     if let Some((sync_type, lines, _)) = lyrics {
         let wanted = existing.as_ref().is_none_or(|r| r.sync_level < 2 && sync_type == SyncType::Word);
         if wanted {
+            validate_lines_quality(&lines, duration_ms)?;
             let album = req.album.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             let query = TrackQuery {
                 title: Some(title.clone()),
@@ -832,6 +846,11 @@ async fn admin_collect(State(state): State<AppState>, headers: HeaderMap, Query(
 }
 
 async fn warm_write_cache(state: &AppState, query: &TrackQuery, row: &DbTrackRow) {
+    if let Some(ref idx) = state.search {
+        if let (Some(t), Some(a)) = (query.title.as_deref(), query.artist.as_deref()) {
+            let _ = idx.upsert(row.id, t, a, query.album.as_deref(), query.duration_ms.unwrap_or(0), row.sync_level);
+        }
+    }
     state.cache.invalidate_track(row.id);
     let cached = CachedTrack {
         track_id: row.id,
@@ -866,6 +885,37 @@ async fn warm_write_cache(state: &AppState, query: &TrackQuery, row: &DbTrackRow
     }
 }
 
+
+async fn search_best(
+    state: &AppState,
+    q: Option<&str>,
+    title: Option<&str>,
+    artist: Option<&str>,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<SearchTrackItem>, AppError> {
+    if let Some(ref idx) = state.search {
+        if idx.has_docs() {
+            let idx = idx.clone();
+            let q = q.map(str::to_owned);
+            let title = title.map(str::to_owned);
+            let artist = artist.map(str::to_owned);
+            let res = tokio::task::spawn_blocking(move || {
+                idx.search(q.as_deref(), title.as_deref(), artist.as_deref(), limit, offset)
+            })
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+            return Ok(res);
+        }
+    }
+    state
+        .db
+        .search_fts(q, title, artist, limit, offset)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
 async fn search_tracks(
     State(state): State<AppState>,
     Query(params): Query<SearchQueryParams>,
@@ -884,17 +934,15 @@ async fn search_tracks(
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let offset = params.offset.unwrap_or(0);
 
-    let results = state
-        .db
-        .search_fts(
-            params.q.as_deref(),
-            params.title.as_deref(),
-            params.artist.as_deref(),
-            limit,
-            offset,
-        )
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let results = search_best(
+        &state,
+        params.q.as_deref(),
+        params.title.as_deref(),
+        params.artist.as_deref(),
+        limit,
+        offset,
+    )
+    .await?;
 
     let mut resp = Json(SearchResponse {
         results,
@@ -1086,6 +1134,236 @@ fn read_linux_rss_bytes() -> Option<u64> {
     }
 }
 
+
+fn validate_lines_quality(lines: &[LyricsLine], duration_ms: u64) -> Result<(), AppError> {
+    if lines.len() < 2 {
+        return Err(AppError::BadRequest(
+            "at least 2 synced lyrics lines are required".to_owned(),
+        ));
+    }
+    if lines.len() > COLLECT_MAX_LINES {
+        return Err(AppError::BadRequest("too many lyrics lines".to_owned()));
+    }
+    let max_ts = duration_ms.saturating_add(30_000);
+    let mut max_seen: u64 = 0;
+    for l in lines {
+        if l.start > max_ts {
+            return Err(AppError::BadRequest(
+                "lyrics timestamp exceeds track duration".to_owned(),
+            ));
+        }
+        if l.start + 10_000 < max_seen {
+            return Err(AppError::BadRequest(
+                "lyrics timestamps are not monotonic".to_owned(),
+            ));
+        }
+        if l.start > max_seen {
+            max_seen = l.start;
+        }
+    }
+    Ok(())
+}
+
+async fn request_pow_challenge(State(state): State<AppState>) -> impl IntoResponse {
+    let (prefix, target) = state.pow.issue();
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "prefix": prefix, "target": target })),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LrclibPublishRequest {
+    track_name: String,
+    artist_name: String,
+    album_name: Option<String>,
+    duration: Option<f64>,
+    duration_ms: Option<u64>,
+    synced_lyrics: Option<String>,
+    plain_lyrics: Option<String>,
+    instrumental: Option<bool>,
+    ttml: Option<String>,
+    lines: Option<Vec<LyricsLine>>,
+    isrc: Option<String>,
+}
+
+async fn lrclib_publish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LrclibPublishRequest>,
+) -> Result<Response, AppError> {
+    if req.instrumental == Some(true) {
+        return Err(AppError::BadRequest(
+            "instrumental-only tracks are not stored by this server".to_owned(),
+        ));
+    }
+    let has_synced = req.synced_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || req.ttml.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || req.lines.as_ref().is_some_and(|l| !l.is_empty());
+    if !has_synced {
+        let _ = req.plain_lyrics;
+        return Err(AppError::BadRequest(
+            "syncedLyrics (or ttml/lines) is required; plain-only lyrics are not stored".to_owned(),
+        ));
+    }
+    let mapped = SubmitLyricsRequest {
+        title: req.track_name,
+        artist: req.artist_name,
+        album: req.album_name,
+        duration: req.duration,
+        duration_ms: req.duration_ms,
+        source: Some("lastwave".to_owned()),
+        isrc: req.isrc,
+        spotify_id: None,
+        yt_id: None,
+        ttml: req.ttml,
+        lrc: req.synced_lyrics,
+        lines: req.lines,
+    };
+    submit_lyrics(State(state), headers, Json(mapped)).await
+}
+
+async fn lrclib_get_by_id(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Response, AppError> {
+    let Some(track) = state
+        .db
+        .track_by_id(id)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    else {
+        return Err(AppError::NotFound("Failed to find specified track".to_owned()));
+    };
+    let raw = decompress_gzip(&track.payload_gzip)
+        .map_err(|e| AppError::Internal(format!("gzip decode error: {e}")))?;
+    let canonical: CanonicalLyricsResponse = serde_json::from_slice(&raw)
+        .map_err(|e| AppError::Internal(format!("canonical json decode error: {e}")))?;
+    let json_bytes = serde_json::to_vec(&canonical.to_lrclib_compat())
+        .map_err(|e| AppError::Internal(format!("compat json encode error: {e}")))?;
+    let mut resp = if accepts_gzip(&headers) {
+        let gz = compress_gzip(&json_bytes)
+            .map_err(|e| AppError::Internal(format!("compat gzip encode error: {e}")))?;
+        let mut r = Bytes::from(gz).into_response();
+        r.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        r
+    } else {
+        Bytes::from(json_bytes).into_response()
+    };
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct LrclibSearchParams {
+    q: Option<String>,
+    track_name: Option<String>,
+    artist_name: Option<String>,
+    album_name: Option<String>,
+}
+
+async fn lrclib_search(
+    State(state): State<AppState>,
+    Query(p): Query<LrclibSearchParams>,
+) -> Result<Response, AppError> {
+    let q_combined = p.q.or(p.album_name);
+    let has_any = [q_combined.as_deref(), p.track_name.as_deref(), p.artist_name.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|s| !s.trim().is_empty());
+    if !has_any {
+        return Err(AppError::BadRequest(
+            "provide q, track_name, or artist_name parameter".to_owned(),
+        ));
+    }
+    let items = search_best(
+        &state,
+        q_combined.as_deref(),
+        p.track_name.as_deref(),
+        p.artist_name.as_deref(),
+        20,
+        0,
+    )
+    .await?;
+
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        if let Ok(Some(row)) = state.db.track_by_id(it.id).await {
+            if let Ok(raw) = decompress_gzip(&row.payload_gzip) {
+                if let Ok(canonical) = serde_json::from_slice::<CanonicalLyricsResponse>(&raw) {
+                    out.push(canonical.to_lrclib_compat());
+                }
+            }
+        }
+    }
+    let mut resp = Json(out).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    Ok(resp)
+}
+
+async fn lrclib_v2_search(
+    State(state): State<AppState>,
+    Query(p): Query<LrclibSearchParams>,
+) -> Result<Response, AppError> {
+    let q_combined = p.q.or(p.album_name);
+    let has_any = [q_combined.as_deref(), p.track_name.as_deref(), p.artist_name.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|s| !s.trim().is_empty());
+    if !has_any {
+        return Err(AppError::BadRequest(
+            "provide q, track_name, or artist_name parameter".to_owned(),
+        ));
+    }
+    let items = search_best(
+        &state,
+        q_combined.as_deref(),
+        p.track_name.as_deref(),
+        p.artist_name.as_deref(),
+        20,
+        0,
+    )
+    .await?;
+    let out: Vec<serde_json::Value> = items
+        .into_iter()
+        .map(|it| {
+            serde_json::json!({
+                "id": it.id,
+                "name": it.title,
+                "trackName": it.title,
+                "artistName": it.artist,
+                "albumName": it.album.unwrap_or_default(),
+                "duration": (it.duration_ms as f64) / 1000.0,
+                "instrumental": false,
+                "syncType": it.sync_type.as_str(),
+            })
+        })
+        .collect();
+    let mut resp = Json(out).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    Ok(resp)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1116,6 +1394,9 @@ mod tests {
             contributor_keys: vec!["testkey".to_owned()],
             admin_password: Some("pw".to_owned()),
             keys_file: std::env::temp_dir().join("lw-test-keys.json"),
+            pow_target: "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_owned(),
+            mmap_size_bytes: 0,
+            tantivy_dir: None,
         }
     }
 
@@ -1336,14 +1617,53 @@ mod tests {
         let client = reqwest::Client::new();
         let base_url = format!("http://{addr}");
 
-        let r1 = client
+        async fn get_pow(client: &reqwest::Client, base_url: &str) -> String {
+            let ch: serde_json::Value = client
+                .post(format!("{base_url}/api/request-challenge"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let prefix = ch["prefix"].as_str().unwrap();
+            let mut n: u64 = 0;
+            let mut target = [0u8; 32];
+            let th = ch["target"].as_str().unwrap();
+            for i in 0..32 {
+                target[i] = u8::from_str_radix(&th[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            loop {
+                let ns = n.to_string();
+                if crate::pow::verify_hash(prefix, &ns, &target) {
+                    return format!("{prefix}:{ns}");
+                }
+                n += 1;
+            }
+        }
+
+        let r0 = client
             .post(format!("{base_url}/v1/lyrics"))
             .header("x-contributor-key", "testkey")
+            .json(&serde_json::json!({
+                "title": "Brand New Song",
+                "artist": "New Artist",
+                "durationMs": 150000,
+                "lrc": "[00:05.00]hello world\n[00:10.00]line two"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), 403);
+
+        let r1 = client
+            .post(format!("{base_url}/v1/lyrics"))
+            .header("x-publish-token", get_pow(&client, &base_url).await)
             .json(&serde_json::json!({
                 "title": "Word Song",
                 "artist": "Artist B",
                 "durationMs": 200000,
-                "ttml": "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"00:01.000\" end=\"00:02.000\"><span begin=\"00:01.000\" end=\"00:02.000\">new</span></p></div></body></tt>"
+                "ttml": "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"00:01.000\" end=\"00:02.000\"><span begin=\"00:01.000\" end=\"00:02.000\">new</span></p><p begin=\"00:03.000\" end=\"00:04.000\"><span begin=\"00:03.000\" end=\"00:04.000\">two</span></p></div></body></tt>"
             }))
             .send()
             .await
@@ -1352,12 +1672,12 @@ mod tests {
 
         let r2 = client
             .post(format!("{base_url}/v1/lyrics"))
-            .header("x-contributor-key", "testkey")
+            .header("x-publish-token", get_pow(&client, &base_url).await)
             .json(&serde_json::json!({
                 "title": "Line Song",
                 "artist": "Artist A",
                 "durationMs": 180000,
-                "lrc": "[00:01.00]other line"
+                "lrc": "[00:01.00]other line\n[00:05.00]second line"
             }))
             .send()
             .await
@@ -1366,12 +1686,12 @@ mod tests {
 
         let r3 = client
             .post(format!("{base_url}/v1/lyrics"))
-            .header("x-contributor-key", "testkey")
+            .header("x-publish-token", get_pow(&client, &base_url).await)
             .json(&serde_json::json!({
                 "title": "Line Song",
                 "artist": "Artist A",
                 "durationMs": 180000,
-                "ttml": "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"00:01.000\" end=\"00:03.000\"><span begin=\"00:01.000\" end=\"00:02.000\">upgraded</span> <span begin=\"00:02.000\" end=\"00:03.000\">word</span></p></div></body></tt>"
+                "ttml": "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"00:01.000\" end=\"00:03.000\"><span begin=\"00:01.000\" end=\"00:02.000\">upgraded</span> <span begin=\"00:02.000\" end=\"00:03.000\">word</span></p><p begin=\"00:04.000\" end=\"00:06.000\"><span begin=\"00:04.000\" end=\"00:06.000\">next</span></p></div></body></tt>"
             }))
             .send()
             .await
@@ -1394,12 +1714,12 @@ mod tests {
 
         let r4 = client
             .post(format!("{base_url}/v1/lyrics"))
-            .header("x-contributor-key", "testkey")
+            .header("x-publish-token", get_pow(&client, &base_url).await)
             .json(&serde_json::json!({
                 "title": "Line Song",
                 "artist": "Artist A",
                 "durationMs": 180000,
-                "ttml": "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"00:01.000\" end=\"00:02.000\"><span begin=\"00:01.000\" end=\"00:02.000\">again</span></p></div></body></tt>"
+                "ttml": "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"00:01.000\" end=\"00:02.000\"><span begin=\"00:01.000\" end=\"00:02.000\">again</span></p><p begin=\"00:03.000\" end=\"00:04.000\"><span begin=\"00:03.000\" end=\"00:04.000\">two</span></p></div></body></tt>"
             }))
             .send()
             .await
@@ -1407,18 +1727,42 @@ mod tests {
         assert_eq!(r4.status(), 409);
 
         let r5 = client
-            .post(format!("{base_url}/v1/lyrics"))
-            .header("x-contributor-key", "testkey")
+            .post(format!("{base_url}/api/publish"))
+            .header("x-publish-token", get_pow(&client, &base_url).await)
             .json(&serde_json::json!({
-                "title": "Brand New Song",
-                "artist": "New Artist",
-                "durationMs": 150000,
-                "lrc": "[00:05.00]hello world"
+                "trackName": "Brand New Song",
+                "artistName": "New Artist",
+                "duration": 150.0,
+                "syncedLyrics": "[00:05.00]hello world\n[00:10.00]line two"
             }))
             .send()
             .await
             .unwrap();
         assert_eq!(r5.status(), 201);
+        let j5: serde_json::Value = r5.json().await.unwrap();
+        let new_id = j5["id"].as_i64().unwrap();
+
+        let gid = client.get(format!("{base_url}/api/get/{new_id}")).send().await.unwrap();
+        assert_eq!(gid.status(), 200);
+        let s1: serde_json::Value = client.get(format!("{base_url}/api/search?q=Brand")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(s1.as_array().unwrap().len(), 1);
+        let s2: serde_json::Value = client.get(format!("{base_url}/api/v2/search?q=Brand")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(s2.as_array().unwrap().len(), 1);
+        assert!(s2[0].get("syncedLyrics").is_none());
+
+        let r_bad = client
+            .post(format!("{base_url}/api/publish"))
+            .header("x-publish-token", get_pow(&client, &base_url).await)
+            .json(&serde_json::json!({
+                "trackName": "Bad Ts",
+                "artistName": "Nobody",
+                "duration": 30.0,
+                "syncedLyrics": "[00:05.00]ok\n[02:00.00]way past end"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), 400);
         assert!(delta_dir.join("delta_01.db").exists());
         assert_eq!(std::fs::metadata(&base_shard).unwrap().len(), base_len_before);
 

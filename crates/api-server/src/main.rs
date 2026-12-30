@@ -5,8 +5,10 @@ mod edge;
 mod error;
 mod keys;
 mod limit;
+mod pow;
 mod query;
 mod routes;
+mod search_index;
 mod state;
 mod stats;
 
@@ -19,6 +21,9 @@ use tracing_subscriber::EnvFilter;
 use config::Config;
 use db::DbPool;
 use state::AppState;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -70,6 +75,22 @@ async fn main() -> anyhow::Result<()> {
     let stats = state.stats.clone();
     stats.spawn_saver();
     let stats_on_exit = stats.clone();
+    let search_on_exit = state.search.clone();
+    if let Some(search_commit) = state.search.clone() {
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(300));
+            every.tick().await;
+            loop {
+                every.tick().await;
+                let s = search_commit.clone();
+                match tokio::task::spawn_blocking(move || s.commit()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "tantivy periodic commit failed"),
+                    Err(e) => tracing::warn!(error = %e, "tantivy commit task panicked"),
+                }
+            }
+        });
+    }
     let limit_state = (limit::Limiter::default(), state.keys.clone());
     let app = routes::build_router(state)
         .layer(axum::middleware::from_fn_with_state(limit_state, limit::limit))
@@ -89,6 +110,9 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("server exited with error")?;
     stats_on_exit.save();
+    if let Some(s) = search_on_exit {
+        let _ = s.commit();
+    }
 
     Ok(())
 }
