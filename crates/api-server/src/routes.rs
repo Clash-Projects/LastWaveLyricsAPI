@@ -61,6 +61,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/docs/app.js", get(serve_js))
         .route("/studio/app.js", get(serve_js))
         .route("/v1/lyrics", get(get_lyrics).post(submit_lyrics))
+        .route("/v1/isrc/{isrc}", get(get_by_isrc))
         .route("/v1/collect", post(collect))
         .route("/v1/search", get(search_tracks))
         .route("/v1/batch", post(batch_lyrics))
@@ -349,6 +350,7 @@ pub struct SearchQueryParams {
     pub q: Option<String>,
     pub title: Option<String>,
     pub artist: Option<String>,
+    pub isrc: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
 }
@@ -546,6 +548,88 @@ async fn lookup_db_track(
     Ok(None)
 }
 
+fn normalize_query_isrc(raw: Option<String>) -> Option<String> {
+    let s = raw?.trim().to_owned();
+    if s.is_empty() {
+        return None;
+    }
+    Some(crate::db::normalize_isrc(&s).unwrap_or(s))
+}
+
+fn cached_response_with_isrc(
+    track: &CachedTrack,
+    isrc: Option<&str>,
+    headers: &HeaderMap,
+    cache_max_age: u32,
+) -> Result<Response, AppError> {
+    let Some(code) = isrc else {
+        return cached_response_from_track(track, headers, cache_max_age);
+    };
+    let plain = decompress_gzip(&track.payload_gzip)
+        .map_err(|e| AppError::Internal(format!("gzip decode error: {e}")))?;
+    let mut val: serde_json::Value = serde_json::from_slice(&plain)
+        .map_err(|e| AppError::Internal(format!("canonical json decode error: {e}")))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("isrc".to_owned(), serde_json::Value::String(code.to_owned()));
+    }
+    let json_bytes = serde_json::to_vec(&val)
+        .map_err(|e| AppError::Internal(format!("canonical json encode error: {e}")))?;
+
+    let cache_ctrl = format!("public, max-age={cache_max_age}");
+    let cache_header = HeaderValue::from_str(&cache_ctrl)
+        .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=300"));
+
+    let mut resp = if accepts_gzip(headers) {
+        let gz = compress_gzip(&json_bytes)
+            .map_err(|e| AppError::Internal(format!("gzip encode error: {e}")))?;
+        let mut r = Bytes::from(gz).into_response();
+        r.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        r
+    } else {
+        Bytes::from(json_bytes).into_response()
+    };
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    h.insert(header::CACHE_CONTROL, cache_header);
+    Ok(resp)
+}
+
+async fn get_by_isrc(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_isrc): Path<String>,
+) -> Result<Response, AppError> {
+    let Some(isrc) = normalize_query_isrc(Some(raw_isrc)) else {
+        return Err(AppError::BadRequest("provide a valid isrc".to_owned()));
+    };
+    let query = TrackQuery {
+        title: None,
+        artist: None,
+        album: None,
+        duration_ms: None,
+        isrc: Some(isrc),
+        spotify_id: None,
+        yt_id: None,
+    };
+    let Some(track) = resolve_lyrics(&state, &query, 0).await? else {
+        return Err(AppError::NotFound("lyrics not found".to_owned()));
+    };
+    let resolved_isrc = state
+        .db
+        .isrcs_for_tracks(&[track.track_id])
+        .await
+        .ok()
+        .and_then(|m| m.get(&track.track_id).cloned())
+        .or(query.isrc);
+    cached_response_with_isrc(&track, resolved_isrc.as_deref(), &headers, 300)
+}
+
 async fn get_lyrics(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -562,7 +646,7 @@ async fn get_lyrics(
         artist: params.artist.filter(|s| !s.trim().is_empty()),
         album: params.album.filter(|s| !s.trim().is_empty()),
         duration_ms: to_duration_ms(params.duration, params.duration_ms),
-        isrc: params.isrc.filter(|s| !s.trim().is_empty()),
+        isrc: normalize_query_isrc(params.isrc),
         spotify_id: params.spotify_id.filter(|s| !s.trim().is_empty()),
         yt_id: params.yt_id.filter(|s| !s.trim().is_empty()),
     };
@@ -571,8 +655,15 @@ async fn get_lyrics(
         return Err(AppError::NotFound("lyrics not found".to_owned()));
     };
 
+    let resolved_isrc = state
+        .db
+        .isrcs_for_tracks(&[track.track_id])
+        .await
+        .ok()
+        .and_then(|m| m.get(&track.track_id).cloned());
+
     // Short browser cache: a word-sync upgrade should reach people within minutes.
-    cached_response_from_track(&track, &headers, 300)
+    cached_response_with_isrc(&track, resolved_isrc.as_deref(), &headers, 300)
 }
 
 /// The lyrics in a submission, in whichever of ttml, lrc or lines it came; None when it has none.
@@ -894,32 +985,101 @@ async fn search_best(
     limit: u32,
     offset: u32,
 ) -> Result<Vec<SearchTrackItem>, AppError> {
-    if let Some(ref idx) = state.search {
+    let has_meta = title.map(str::trim).is_some_and(|s| !s.is_empty())
+        || artist.map(str::trim).is_some_and(|s| !s.is_empty());
+    if !has_meta {
+        if let Some(code) = q.and_then(crate::db::normalize_isrc) {
+            return if offset == 0 {
+                state
+                    .db
+                    .search_by_isrc(&code)
+                    .await
+                    .map(|opt| opt.into_iter().collect())
+                    .map_err(|e| AppError::Internal(e.to_string()))
+            } else {
+                Ok(Vec::new())
+            };
+        }
+    }
+
+    let mut results = if let Some(ref idx) = state.search {
         if idx.has_docs() {
             let idx = idx.clone();
             let q = q.map(str::to_owned);
             let title = title.map(str::to_owned);
             let artist = artist.map(str::to_owned);
-            let res = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 idx.search(q.as_deref(), title.as_deref(), artist.as_deref(), limit, offset)
             })
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-            return Ok(res);
+            .map_err(|e| AppError::Internal(e.to_string()))?
+        } else {
+            state
+                .db
+                .search_fts(q, title, artist, limit, offset)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?
+        }
+    } else {
+        state
+            .db
+            .search_fts(q, title, artist, limit, offset)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    };
+
+    let missing_ids: Vec<i64> = results
+        .iter()
+        .filter(|it| it.isrc.is_none())
+        .map(|it| it.id)
+        .collect();
+    if !missing_ids.is_empty() {
+        if let Ok(map) = state.db.isrcs_for_tracks(&missing_ids).await {
+            for it in &mut results {
+                if it.isrc.is_none() {
+                    if let Some(code) = map.get(&it.id) {
+                        it.isrc = Some(code.clone());
+                    }
+                }
+            }
         }
     }
-    state
-        .db
-        .search_fts(q, title, artist, limit, offset)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))
+    Ok(results)
 }
 
 async fn search_tracks(
     State(state): State<AppState>,
     Query(params): Query<SearchQueryParams>,
 ) -> Result<Response, AppError> {
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let offset = params.offset.unwrap_or(0);
+
+    if let Some(raw_isrc) = params.isrc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let results = if offset == 0 {
+            state
+                .db
+                .search_by_isrc(raw_isrc)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut resp = Json(SearchResponse {
+            results,
+            limit,
+            offset,
+        })
+        .into_response();
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=300"),
+        );
+        return Ok(resp);
+    }
+
     let has_any = [params.q.as_deref(), params.title.as_deref(), params.artist.as_deref()]
         .into_iter()
         .flatten()
@@ -927,12 +1087,9 @@ async fn search_tracks(
 
     if !has_any {
         return Err(AppError::BadRequest(
-            "provide q, title, or artist search parameter".to_owned(),
+            "provide q, isrc, title, or artist search parameter".to_owned(),
         ));
     }
-
-    let limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let offset = params.offset.unwrap_or(0);
 
     let results = search_best(
         &state,
@@ -952,7 +1109,7 @@ async fn search_tracks(
     .into_response();
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=3600"),
+        HeaderValue::from_static("public, max-age=300"),
     );
     Ok(resp)
 }
@@ -991,15 +1148,25 @@ async fn batch_lyrics(
                 artist: item.artist.filter(|s| !s.trim().is_empty()),
                 album: item.album.filter(|s| !s.trim().is_empty()),
                 duration_ms: to_duration_ms(item.duration, item.duration_ms),
-                isrc: item.isrc.filter(|s| !s.trim().is_empty()),
+                isrc: normalize_query_isrc(item.isrc),
                 spotify_id: item.spotify_id.filter(|s| !s.trim().is_empty()),
                 yt_id: item.yt_id.filter(|s| !s.trim().is_empty()),
             };
 
             let resolved = match resolve_lyrics(&state, &query, tol_ms).await {
-                Ok(Some(track)) => decompress_gzip(&track.payload_gzip)
-                    .ok()
-                    .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok()),
+                Ok(Some(track)) => {
+                    let mut val = decompress_gzip(&track.payload_gzip)
+                        .ok()
+                        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+                    if let Some(serde_json::Value::Object(ref mut obj)) = val {
+                        if let Ok(map) = state.db.isrcs_for_tracks(&[track.track_id]).await {
+                            if let Some(code) = map.get(&track.track_id) {
+                                obj.insert("isrc".to_owned(), serde_json::Value::String(code.clone()));
+                            }
+                        }
+                    }
+                    val
+                }
                 _ => None,
             };
 

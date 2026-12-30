@@ -602,6 +602,159 @@ impl DbPool {
         Ok(overall.map(|(_, row)| row))
     }
 
+    pub async fn isrcs_for_tracks(&self, track_ids: &[i64]) -> Result<HashMap<i64, String>> {
+        if track_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids: Vec<i64> = track_ids.to_vec();
+        let pools = self.read_pools.read().await.clone();
+        let placeholders = std::iter::repeat("?").take(ids.len()).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT track_id, external_id FROM external_ids WHERE provider = 'isrc' AND track_id IN ({placeholders})"
+        );
+        let futs = pools.into_iter().map(|pool| {
+            let sql = sql.clone();
+            let ids = ids.clone();
+            tokio::task::spawn_blocking(move || -> Result<Vec<(i64, String)>> {
+                let conn = pool.get()?;
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+        });
+        let mut out: HashMap<i64, String> = HashMap::new();
+        for res in join_all(futs).await {
+            if let Ok(Ok(rows)) = res {
+                for (tid, isrc) in rows {
+                    out.entry(tid).or_insert(isrc);
+                }
+            }
+        }
+        let missing: Vec<i64> = ids.into_iter().filter(|id| !out.contains_key(id)).collect();
+        if !missing.is_empty() {
+            let mph = std::iter::repeat("?").take(missing.len()).collect::<Vec<_>>().join(",");
+            let csql = format!(
+                "SELECT track_id, isrc FROM all_collected WHERE isrc IS NOT NULL AND track_id IN ({mph})"
+            );
+            if let Ok(Some(rows)) = self
+                .with_collect(move |c| {
+                    let mut stmt = c.prepare(&csql)?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(missing.iter()), |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(rows)
+                })
+                .await
+            {
+                for (tid, isrc) in rows {
+                    out.entry(tid).or_insert(isrc);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn search_by_isrc(&self, raw_isrc: &str) -> Result<Option<SearchTrackItem>> {
+        let lookup = normalize_isrc(raw_isrc).unwrap_or_else(|| raw_isrc.trim().to_ascii_uppercase());
+        if lookup.is_empty() {
+            return Ok(None);
+        }
+        let pools = self.read_pools.read().await.clone();
+        let futs = pools.into_iter().map(|pool| {
+            let code = lookup.clone();
+            tokio::task::spawn_blocking(move || -> Result<Option<SearchTrackItem>> {
+                let conn = pool.get()?;
+                let row = conn
+                    .query_row(
+                        "SELECT t.id, t.title, t.artist, t.album, t.duration_ms, t.sync_level, e.external_id
+                         FROM external_ids e
+                         INNER JOIN tracks t ON t.id = e.track_id
+                         WHERE e.provider = 'isrc' AND e.external_id = ?1
+                         LIMIT 1",
+                        params![code],
+                        |r| {
+                            let sync_level: i64 = r.get(5)?;
+                            Ok(SearchTrackItem {
+                                id: r.get(0)?,
+                                title: r.get(1)?,
+                                artist: r.get(2)?,
+                                album: r.get(3)?,
+                                duration_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                                sync_type: SyncType::from_level(sync_level),
+                                source: PUBLIC_SOURCE.to_owned(),
+                                isrc: Some(r.get(6)?),
+                            })
+                        },
+                    )
+                    .optional()?;
+                Ok(row)
+            })
+        });
+        let mut best: Option<SearchTrackItem> = None;
+        for res in join_all(futs).await {
+            if let Ok(Ok(Some(hit))) = res {
+                let replace = best.as_ref().is_none_or(|b| hit.sync_type > b.sync_type);
+                if replace {
+                    best = Some(hit);
+                }
+            }
+        }
+        if best.is_none() {
+            let code = lookup.clone();
+            let collected = self
+                .with_collect(move |c| {
+                    c.query_row(
+                        "SELECT track_id FROM all_collected WHERE isrc = ?1 LIMIT 1",
+                        params![code],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()
+                })
+                .await?
+                .flatten();
+            if let Some(tid) = collected {
+                let pools = self.read_pools.read().await.clone();
+                for pool in pools {
+                    let code2 = lookup.clone();
+                    if let Ok(Ok(Some(hit))) = tokio::task::spawn_blocking(move || -> Result<Option<SearchTrackItem>> {
+                        let conn = pool.get()?;
+                        Ok(conn
+                            .query_row(
+                                "SELECT id, title, artist, album, duration_ms, sync_level FROM tracks WHERE id = ?1",
+                                params![tid],
+                                |r| {
+                                    let sync_level: i64 = r.get(5)?;
+                                    Ok(SearchTrackItem {
+                                        id: r.get(0)?,
+                                        title: r.get(1)?,
+                                        artist: r.get(2)?,
+                                        album: r.get(3)?,
+                                        duration_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                                        sync_type: SyncType::from_level(sync_level),
+                                        source: PUBLIC_SOURCE.to_owned(),
+                                        isrc: Some(code2.clone()),
+                                    })
+                                },
+                            )
+                            .optional()?)
+                    })
+                    .await
+                    {
+                        best = Some(hit);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
+
     pub async fn search_fts(
         &self,
         q: Option<&str>,
@@ -610,6 +763,18 @@ impl DbPool {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<SearchTrackItem>> {
+        let has_meta = title.map(str::trim).is_some_and(|s| !s.is_empty())
+            || artist.map(str::trim).is_some_and(|s| !s.is_empty());
+        if !has_meta {
+            if let Some(code) = q.and_then(normalize_isrc) {
+                return if offset == 0 {
+                    Ok(self.search_by_isrc(&code).await?.into_iter().collect())
+                } else {
+                    Ok(Vec::new())
+                };
+            }
+        }
+
         let mut parts = Vec::new();
         if let Some(q_val) = q.map(str::trim).filter(|s| !s.is_empty()) {
             let clean = sanitize_fts_query(q_val);
@@ -636,62 +801,200 @@ impl DbPool {
         }
 
         let pools = self.read_pools.read().await.clone();
-        let per_shard_limit = (limit + offset).clamp(SEARCH_CANDIDATES, 200);
-        let words: Vec<String> = [q, title, artist].into_iter().flatten().flat_map(|s| s.split_whitespace()).map(str::to_lowercase).collect();
-        let futs = pools.into_iter().map(|pool| {
+        let per_shard_limit = (limit + offset).clamp(SEARCH_CANDIDATES, 500) as i64;
+        let words: Vec<String> = [q, title, artist]
+            .into_iter()
+            .flatten()
+            .flat_map(|s| s.split(|c: char| !c.is_alphanumeric() && c != '\''))
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+
+        let futs = pools.iter().enumerate().map(|(shard_idx, pool)| {
+            let pool = pool.clone();
             let match_expr = match_expr.clone();
-            tokio::task::spawn_blocking(move || -> Result<Vec<SearchTrackItem>> {
+            tokio::task::spawn_blocking(move || -> Result<Vec<(usize, i64, String, String, f64)>> {
                 let conn = pool.get()?;
-                let mut stmt = conn.prepare(
-                    "SELECT t.id, t.title, t.artist, t.album, t.duration_ms, t.sync_level, t.source
-                     FROM tracks_fts f
-                     INNER JOIN tracks t ON t.id = f.rowid
-                     WHERE tracks_fts MATCH ?1
-                     LIMIT ?2",
-                )?;
+                let bounded_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM tracks_fts WHERE tracks_fts MATCH ?1 LIMIT 2001)",
+                        params![match_expr],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(2001);
 
-                let items = stmt
-                    .query_map(params![match_expr, per_shard_limit as i64], |r| {
-                        let sync_level: i64 = r.get(5)?;
-                        Ok(SearchTrackItem {
-                            id: r.get(0)?,
-                            title: r.get(1)?,
-                            artist: r.get(2)?,
-                            album: r.get(3)?,
-                            duration_ms: r.get::<_, i64>(4)?.max(0) as u64,
-                            sync_type: SyncType::from_level(sync_level),
-                            source: PUBLIC_SOURCE.to_owned(),
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-
-                Ok(items)
+                let mut out = Vec::new();
+                if bounded_count < 2001 {
+                    let mut stmt = conn.prepare(
+                        "SELECT rowid, title, artist, bm25(tracks_fts, 10.0, 2.0, 0.5)
+                         FROM tracks_fts
+                         WHERE tracks_fts MATCH ?1
+                         ORDER BY 4
+                         LIMIT ?2",
+                    )?;
+                    let rows = stmt.query_map(params![match_expr, per_shard_limit], |r| {
+                        Ok((
+                            shard_idx,
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, f64>(3)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        out.push(row?);
+                    }
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT rowid, title, artist
+                         FROM tracks_fts
+                         WHERE tracks_fts MATCH ?1
+                         LIMIT ?2",
+                    )?;
+                    let rows = stmt.query_map(params![match_expr, per_shard_limit], |r| {
+                        Ok((
+                            shard_idx,
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            0.0_f64,
+                        ))
+                    })?;
+                    for row in rows {
+                        out.push(row?);
+                    }
+                }
+                Ok(out)
             })
         });
 
-        let mut deduped: HashMap<String, SearchTrackItem> = HashMap::new();
+        struct CandidateGroup {
+            title: String,
+            artist: String,
+            freq: usize,
+            best_bm25: f64,
+            refs: Vec<(usize, i64)>,
+        }
+
+        let mut groups: HashMap<String, CandidateGroup> = HashMap::new();
         for res in join_all(futs).await {
             if let Ok(Ok(items)) = res {
-                for item in items {
-                    let key = dedupe_key(
-                        &normalize_artist(&item.artist),
-                        &normalize_title(&item.title),
-                        item.duration_ms,
-                    );
-                    let replace = deduped
-                        .get(&key)
-                        .is_none_or(|cur| item.sync_type > cur.sync_type);
-                    if replace {
-                        deduped.insert(key, item);
+                for (shard_idx, rowid, t, a, score) in items {
+                    let gkey = search_group_key(&a, &t);
+                    let entry = groups.entry(gkey).or_insert_with(|| CandidateGroup {
+                        title: t.clone(),
+                        artist: a.clone(),
+                        freq: 0,
+                        best_bm25: score,
+                        refs: Vec::new(),
+                    });
+                    entry.freq += 1;
+                    if score < entry.best_bm25 {
+                        entry.best_bm25 = score;
                     }
+                    entry.refs.push((shard_idx, rowid));
                 }
             }
         }
-        let mut merged: Vec<SearchTrackItem> = deduped.into_values().collect();
-        merged.sort_by_cached_key(|it| (search_rank(it, &words), std::cmp::Reverse(it.sync_type.clone()), it.id));
-        let start = (offset as usize).min(merged.len());
-        let end = (start + limit as usize).min(merged.len());
-        Ok(merged[start..end].to_vec())
+
+        let mut ranked: Vec<CandidateGroup> = groups.into_values().collect();
+        ranked.sort_by_cached_key(|g| {
+            let tier = match_tier(&g.title, &g.artist, &words);
+            let srank = search_rank_fields(&g.title, &g.artist, &words);
+            let bm_ord = (g.best_bm25 * 1000.0).round() as i64;
+            let max_id = g.refs.iter().map(|(_, id)| *id).max().unwrap_or(0);
+            (tier, std::cmp::Reverse(g.freq), srank, bm_ord, std::cmp::Reverse(max_id))
+        });
+
+        let start = (offset as usize).min(ranked.len());
+        let end = (start + limit as usize).min(ranked.len());
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let slice = &mut ranked[start..end];
+
+        let mut by_shard: HashMap<usize, Vec<i64>> = HashMap::new();
+        let mut group_ids: Vec<Vec<(usize, i64)>> = Vec::with_capacity(slice.len());
+        for g in slice.iter_mut() {
+            g.refs.sort_by(|a, b| b.1.cmp(&a.1));
+            g.refs.truncate(6);
+            for &(sidx, rid) in &g.refs {
+                by_shard.entry(sidx).or_default().push(rid);
+            }
+            group_ids.push(g.refs.clone());
+        }
+
+        let hydrate_futs = by_shard.into_iter().filter_map(|(sidx, mut ids)| {
+            let pool = pools.get(sidx)?.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            Some(tokio::task::spawn_blocking(move || -> Result<HashMap<(usize, i64), SearchTrackItem>> {
+                let conn = pool.get()?;
+                let ph = std::iter::repeat("?").take(ids.len()).collect::<Vec<_>>().join(",");
+                let sql = format!(
+                    "SELECT id, title, artist, album, duration_ms, sync_level
+                     FROM tracks
+                     WHERE id IN ({ph})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+                        let id: i64 = r.get(0)?;
+                        let sync_level: i64 = r.get(5)?;
+                        Ok((
+                            (sidx, id),
+                            SearchTrackItem {
+                                id,
+                                title: r.get(1)?,
+                                artist: r.get(2)?,
+                                album: r.get(3)?,
+                                duration_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                                sync_type: SyncType::from_level(sync_level),
+                                source: PUBLIC_SOURCE.to_owned(),
+                                isrc: None,
+                            },
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+                Ok(rows)
+            }))
+        });
+
+        let mut hydrated: HashMap<(usize, i64), SearchTrackItem> = HashMap::new();
+        for res in join_all(hydrate_futs).await {
+            if let Ok(Ok(map)) = res {
+                hydrated.extend(map);
+            }
+        }
+
+        let mut page: Vec<SearchTrackItem> = Vec::with_capacity(group_ids.len());
+        for refs in group_ids {
+            let mut best_item: Option<SearchTrackItem> = None;
+            for key in refs {
+                if let Some(it) = hydrated.remove(&key) {
+                    let replace = best_item.as_ref().is_none_or(|cur| {
+                        (it.sync_type.clone(), std::cmp::Reverse(clean_title_penalty(&it.title)), it.id)
+                            > (cur.sync_type.clone(), std::cmp::Reverse(clean_title_penalty(&cur.title)), cur.id)
+                    });
+                    if replace {
+                        best_item = Some(it);
+                    }
+                }
+            }
+            if let Some(it) = best_item {
+                page.push(it);
+            }
+        }
+
+        let page_ids: Vec<i64> = page.iter().map(|it| it.id).collect();
+        if let Ok(isrcs) = self.isrcs_for_tracks(&page_ids).await {
+            for it in &mut page {
+                if let Some(code) = isrcs.get(&it.id) {
+                    it.isrc = Some(code.clone());
+                }
+            }
+        }
+        Ok(page)
     }
 
     async fn find_existing_for_write(
@@ -1026,11 +1329,127 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<DbTrackRow> {
     })
 }
 
-const SEARCH_CANDIDATES: u32 = 60;
+const SEARCH_CANDIDATES: u32 = 500;
 
-fn search_rank(item: &SearchTrackItem, words: &[String]) -> u8 {
-    let title = item.title.to_lowercase();
-    let artist = item.artist.to_lowercase();
+fn strip_version_tags(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    let chars: Vec<char> = lower.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '(' || ch == '[' {
+            let close = if ch == '(' { ')' } else { ']' };
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
+                let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                let trimmed = inner.trim();
+                let is_noise = [
+                    "feat", "ft.", "ft ", "with ", "prod", "explicit", "clean",
+                    "album version", "radio edit", "single version", "bonus",
+                    "deluxe", "remaster", "live", "slowed", "reverb", "sped up",
+                    "mono", "stereo", "audio", "official", "lyrics", "video",
+                ]
+                .iter()
+                .any(|kw| trimmed.starts_with(kw) || trimmed.contains("remaster"));
+                if is_noise {
+                    i += 1 + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn clean_tokens_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            out.push(c);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn primary_artist_key(raw: &str) -> String {
+    let stripped = strip_version_tags(raw);
+    let mut cut = stripped.as_str();
+    for sep in [",", "&", " feat.", " feat ", " ft.", " ft ", " with ", " and ", " x "] {
+        if let Some(pos) = cut.find(sep) {
+            let left = cut[..pos].trim();
+            if !left.is_empty() {
+                cut = left;
+            }
+        }
+    }
+    clean_tokens_str(cut)
+}
+
+pub(crate) fn search_group_key(artist: &str, title: &str) -> String {
+    let a = primary_artist_key(artist);
+    let t = clean_tokens_str(&strip_version_tags(title));
+    format!("{a}|{t}")
+}
+
+fn token_prefix_match(haystack: &str, words: &[String]) -> bool {
+    let toks: Vec<&str> = haystack
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|s| !s.is_empty())
+        .collect();
+    words
+        .iter()
+        .all(|w| toks.iter().any(|tok| tok.starts_with(w.as_str())))
+}
+
+pub(crate) fn match_tier(title: &str, artist: &str, words: &[String]) -> u8 {
+    if words.is_empty() {
+        return 0;
+    }
+    let tl = title.to_lowercase();
+    if token_prefix_match(&tl, words) {
+        0
+    } else {
+        let both = format!("{tl} {}", artist.to_lowercase());
+        if token_prefix_match(&both, words) {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+pub(crate) fn clean_title_penalty(title: &str) -> u8 {
+    let l = title.to_lowercase();
+    if ["slowed", "reverb", "sped up", "nightcore", "karaoke", "8d", "chopped"]
+        .iter()
+        .any(|kw| l.contains(kw))
+    {
+        3
+    } else if ["live", "remix", "instrumental", "cover", "acoustic"]
+        .iter()
+        .any(|kw| l.contains(kw))
+    {
+        2
+    } else if ["explicit", "clean", "album version", "single version"]
+        .iter()
+        .any(|kw| l.contains(kw))
+    {
+        1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn search_rank_fields(raw_title: &str, raw_artist: &str, words: &[String]) -> u8 {
+    let title = raw_title.to_lowercase();
+    let artist = raw_artist.to_lowercase();
     let whole = words.join(" ");
     let both = format!("{title} {artist}");
     let starts_word = |w: &str| both.split(|c: char| !c.is_alphanumeric() && c != '\x27').any(|tok| tok.starts_with(w));
@@ -1051,11 +1470,59 @@ fn search_rank(item: &SearchTrackItem, words: &[String]) -> u8 {
 }
 
 #[cfg(test)]
+fn search_rank(item: &SearchTrackItem, words: &[String]) -> u8 {
+    search_rank_fields(&item.title, &item.artist, words)
+}
+
+/// Normalize a user-provided ISRC (strips spaces/hyphens, uppercases) and validate its 12-char shape.
+pub fn normalize_isrc(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let b = cleaned.as_bytes();
+    if b.len() == 12
+        && b[..2].iter().all(u8::is_ascii_uppercase)
+        && b[2..5].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && b[5..].iter().all(u8::is_ascii_digit)
+    {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
 mod search_rank_tests {
     use super::*;
 
     fn item(title: &str, artist: &str) -> SearchTrackItem {
-        SearchTrackItem { id: 1, title: title.into(), artist: artist.into(), album: None, duration_ms: 0, sync_type: SyncType::from_level(1), source: String::new() }
+        SearchTrackItem { id: 1, title: title.into(), artist: artist.into(), album: None, duration_ms: 0, sync_type: SyncType::from_level(1), source: String::new(), isrc: None }
+    }
+
+    #[test]
+    fn dedupes_feat_and_artist_variants() {
+        let k1 = search_group_key("Kid Cudi, Eminem", "The Adventures of Moon Man & Slim Shady (with Eminem)");
+        let k2 = search_group_key("Kid Cudi", "The Adventures of Moon Man & Slim Shady (feat. Eminem)");
+        let k3 = search_group_key("KID CUDI & EMINEM", "THE ADVENTURES OF MOON MAN & SLIM SHADY");
+        assert_eq!(k1, k2);
+        assert_eq!(k2, k3);
+    }
+
+    #[test]
+    fn title_match_outranks_album_only() {
+        let w = vec!["slim".to_string(), "shady".to_string()];
+        assert_eq!(match_tier("The Real Slim Shady", "Eminem", &w), 0);
+        assert_eq!(match_tier("My Name Is", "Eminem", &w), 2);
+    }
+
+    #[test]
+    fn normalizes_valid_isrc_only() {
+        assert_eq!(normalize_isrc("us-ug1-1904206").as_deref(), Some("USUG11904206"));
+        assert_eq!(normalize_isrc(" JPR502303307 ").as_deref(), Some("JPR502303307"));
+        assert_eq!(normalize_isrc("blinding lights"), None);
+        assert_eq!(normalize_isrc("USUG1190420"), None);
     }
 
     #[test]

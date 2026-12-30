@@ -34,6 +34,23 @@ async fn main() -> anyhow::Result<()> {
         .compact()
         .init();
 
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--build-search-index") {
+        if args.len() < 4 {
+            anyhow::bail!("usage: api-server --build-search-index <out_dir> <db1> [db2 ...]");
+        }
+        let out_dir = PathBuf::from(&args[2]);
+        let dbs: Vec<PathBuf> = args[3..].iter().map(PathBuf::from).collect();
+        let heap: usize = std::env::var("TANTIVY_HEAP_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(128_000_000);
+        let started = std::time::Instant::now();
+        let total = search_index::SearchIndex::build_from_sqlite_dbs(&out_dir, &dbs, heap)?;
+        tracing::info!(out = ?out_dir, tracks = total, secs = started.elapsed().as_secs_f64(), "tantivy index built");
+        return Ok(());
+    }
+
     let cfg = Config::from_env();
     tracing::info!(
         bind_addr = %cfg.bind_addr,

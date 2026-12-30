@@ -234,6 +234,10 @@ function buildSnippets(base) {
       curl: `curl -s --compressed \\\n  "${base}/v1/lyrics?isrc=USUG11904206"`,
       js: `const params = new URLSearchParams({\n  title: "Blinding Lights",\n  artist: "The Weeknd",\n});\nconst track = await (await fetch(\`${base}/v1/lyrics?\${params}\`)).json();`,
     },
+    isrc: {
+      curl: `curl -s --compressed \\\n  "${base}/v1/isrc/USUG11904206"`,
+      js: `const track = await (await fetch("${base}/v1/isrc/USUG11904206")).json();`,
+    },
     search: {
       curl: `curl -s "${base}/v1/search?q=blinding+lights&limit=10"`,
       js: `const res = await fetch("${base}/v1/search?q=blinding+lights&limit=10");\nconst { results } = await res.json();`,
@@ -324,7 +328,8 @@ document.querySelectorAll('code[data-hl]').forEach((node) => highlight(node, nod
 
 const TRY = {
   lyrics: { path: '/v1/lyrics', fields: [['title', 'Wildest Dreams'], ['artist', 'Taylor Swift'], ['album', ''], ['duration', ''], ['isrc', '']] },
-  search: { path: '/v1/search', fields: [['q', 'blinding lights'], ['limit', '5'], ['offset', '']] },
+  isrc: { path: '/v1/isrc/{isrc}', fields: [['isrc', 'JPR502303307']] },
+  search: { path: '/v1/search', fields: [['q', 'blinding lights'], ['isrc', ''], ['limit', '5'], ['offset', '']] },
   track: { path: '/v1/track/{id}', fields: [['id', '2']] },
   lrclib: { path: '/api/get', fields: [['track_name', 'Blinding Lights'], ['artist_name', 'The Weeknd'], ['duration', '']] },
   'lrclib-id': { path: '/api/get/{id}', fields: [['id', '2']] },
@@ -532,6 +537,7 @@ function songUrl(item) {
   const p = new URLSearchParams({ title: item.title, artist: item.artist });
   if (item.album) p.set('album', item.album);
   if (item.durationMs) p.set('duration_ms', String(item.durationMs));
+  if (item.isrc) p.set('isrc', item.isrc);
   return `/song?${p}`;
 }
 
@@ -552,7 +558,7 @@ function resultCard(item, i) {
   btn.style.setProperty('--i', String(Math.min(i, 12)));
 
   const main = el('span', 'result-main');
-  main.append(el('span', 'result-title', item.title), el('span', 'result-sub', [item.artist, item.album].filter(Boolean).join(' \u00b7 ')));
+  main.append(el('span', 'result-title', item.title), el('span', 'result-sub', [item.artist, item.album, item.isrc].filter(Boolean).join(' \u00b7 ')));
 
   const side = el('span', 'result-side');
   side.append(syncTag(item), el('span', 'result-time', formatDuration(item.durationMs)));
@@ -669,7 +675,7 @@ function renderSuggest(items, q) {
     a.setAttribute('aria-selected', 'false');
     a.style.setProperty('--i', String(i));
     const main = el('span', 'sug-main');
-    main.append(highlighted(item.title, q), el('span', 'sug-artist', item.artist));
+    main.append(highlighted(item.title, q), el('span', 'sug-artist', [item.artist, item.isrc].filter(Boolean).join(' \u00b7 ')));
     a.append(observeThumb(el('span', 'thumb'), item), main, syncTag(item));
     a.addEventListener('pointerenter', () => setActive(i));
     return a;
@@ -776,9 +782,9 @@ async function loadTrack(query) {
     state.format = body.syncType === 'word' ? 'word' : 'line';
     showTrackHead(body);
     renderLyrics();
-    renderMeta(body, {});
+    renderMeta(body, body.isrc ? { isrc: body.isrc } : {});
     const info = body.id ? fetch(`${API_BASE}/v1/track/${body.id}`).then((r) => (r.ok ? r.json() : null)).catch(() => null) : Promise.resolve(null);
-    info.then((i) => { if (seq === loadSeq && i) renderMeta(body, i.externalIds || {}); });
+    info.then((i) => { if (seq === loadSeq && i) renderMeta(body, { ...(body.isrc ? { isrc: body.isrc } : {}), ...(i.externalIds || {}) }); });
     showHeaderCover(body, seq, info);
   } catch (err) {
     if (seq !== loadSeq) return;

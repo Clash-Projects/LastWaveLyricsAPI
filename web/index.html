@@ -51,10 +51,10 @@
     </div>
     <search class="search-wrap">
       <form id="search-form" action="/v1/search" method="GET" role="search">
-        <label for="search-q" class="visually-hidden">Search songs or artists</label>
+        <label for="search-q" class="visually-hidden">Search songs, artists, or ISRC</label>
         <div class="search-box">
           <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input id="search-q" name="q" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="suggest" placeholder="Search a song or artist" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
+          <input id="search-q" name="q" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="suggest" placeholder="Search a song, artist, or ISRC" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search">
           <kbd class="kbd-hint" aria-hidden="true">/</kbd>
         </div>
       </form>
@@ -118,6 +118,7 @@
           <div class="nav-group-title">Endpoints</div>
           <ul>
             <li><a href="#doc-get-lyrics" data-doc-link><span class="method-mini method-get">GET</span><code>/v1/lyrics</code></a></li>
+            <li><a href="#doc-isrc" data-doc-link><span class="method-mini method-get">GET</span><code>/v1/isrc/{isrc}</code></a></li>
             <li><a href="#doc-search" data-doc-link><span class="method-mini method-get">GET</span><code>/v1/search</code></a></li>
             <li><a href="#doc-track" data-doc-link><span class="method-mini method-get">GET</span><code>/v1/track/{id}</code></a></li>
             <li><a href="#doc-batch" data-doc-link><span class="method-mini method-post">POST</span><code>/v1/batch</code></a></li>
@@ -255,15 +256,36 @@
         <div class="try" data-try="lyrics"></div>
       </section>
 
+      <section id="doc-isrc" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/v1/isrc/{isrc}</code></div>
+        <h2>Get lyrics by ISRC</h2>
+        <p>Direct lookup by 12-character ISRC. Lowercase and hyphens (for example <code>us-ug1-1904206</code>) are normalized automatically.</p>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-isrc" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-isrc" data-template="isrc"></code></pre>
+        </div>
+        <div class="try" data-try="isrc"></div>
+      </section>
+
       <section id="doc-search" class="doc-section endpoint" tabindex="-1">
         <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/v1/search</code></div>
         <h2>Search</h2>
-        <p>Full-text search across title, artist and album.</p>
+        <p>Fast full-text search across title, artist and album, with automatic ISRC detection and popularity-aware deduplicated ranking.</p>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Parameter</th><th>Type</th><th>Description</th></tr></thead>
             <tbody>
-              <tr><td><code>q</code></td><td>string</td><td>Free-form query.</td></tr>
+              <tr><td><code>q</code></td><td>string</td><td>Free-form query or 12-character ISRC (hyphens optional).</td></tr>
+              <tr><td><code>isrc</code></td><td>string</td><td>Optional. Exact ISRC lookup.</td></tr>
               <tr><td><code>title</code></td><td>string</td><td>Optional. Narrow to a title.</td></tr>
               <tr><td><code>artist</code></td><td>string</td><td>Optional. Narrow to an artist.</td></tr>
               <tr><td><code>limit</code></td><td>integer</td><td>Optional. Results per page, up to 100.</td></tr>
@@ -301,7 +323,8 @@
       "album": "After Hours",
       "durationMs": 200040,
       "syncType": "word",
-      "source": "lastwave"
+      "source": "lastwave",
+      "isrc": "USUG11904206"
     }
   ],
   "limit": 20,

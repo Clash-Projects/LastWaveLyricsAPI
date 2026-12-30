@@ -201,9 +201,25 @@ impl SearchIndex {
 
         let query = BooleanQuery::new(clauses);
         let searcher = self.reader.searcher();
-        let top_docs = searcher.search(&query, &TopDocs::with_limit(limit).and_offset(offset))?;
-        let mut results = Vec::with_capacity(top_docs.len());
-        for (_score, addr) in top_docs {
+        let candidate_limit = (limit + offset).clamp(500, 1000);
+        let top_docs = searcher.search(&query, &TopDocs::with_limit(candidate_limit))?;
+
+        let words: Vec<String> = [q, title, artist]
+            .into_iter()
+            .flatten()
+            .flat_map(|s| s.split(|c: char| !c.is_alphanumeric() && c != '\''))
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+
+        struct Group {
+            best_item: SearchTrackItem,
+            freq: usize,
+            best_score: f32,
+        }
+
+        let mut groups: std::collections::HashMap<String, Group> = std::collections::HashMap::new();
+        for (score, addr) in top_docs {
             let doc: TantivyDocument = searcher.doc(addr)?;
             let id = doc.get_first(self.fields.id).and_then(|v| v.as_i64()).unwrap_or(0);
             let title_s = doc.get_first(self.fields.title).and_then(|v| v.as_str()).unwrap_or("").to_owned();
@@ -216,7 +232,7 @@ impl SearchIndex {
                 .map(str::to_owned);
             let duration_ms = doc.get_first(self.fields.duration_ms).and_then(|v| v.as_u64()).unwrap_or(0);
             let sync_level = doc.get_first(self.fields.sync_level).and_then(|v| v.as_u64()).unwrap_or(1);
-            results.push(SearchTrackItem {
+            let item = SearchTrackItem {
                 id,
                 title: title_s,
                 artist: artist_s,
@@ -224,9 +240,61 @@ impl SearchIndex {
                 duration_ms,
                 sync_type: SyncType::from_level(sync_level as i64),
                 source: crate::db::PUBLIC_SOURCE.to_owned(),
-            });
+                isrc: None,
+            };
+            let gkey = crate::db::search_group_key(&item.artist, &item.title);
+            match groups.get_mut(&gkey) {
+                Some(g) => {
+                    g.freq += 1;
+                    if score > g.best_score {
+                        g.best_score = score;
+                    }
+                    let replace = (
+                        item.sync_type.clone(),
+                        std::cmp::Reverse(crate::db::clean_title_penalty(&item.title)),
+                        item.id,
+                    ) > (
+                        g.best_item.sync_type.clone(),
+                        std::cmp::Reverse(crate::db::clean_title_penalty(&g.best_item.title)),
+                        g.best_item.id,
+                    );
+                    if replace {
+                        g.best_item = item;
+                    }
+                }
+                None => {
+                    groups.insert(
+                        gkey,
+                        Group {
+                            best_item: item,
+                            freq: 1,
+                            best_score: score,
+                        },
+                    );
+                }
+            }
         }
-        Ok(results)
+
+        let mut ranked: Vec<Group> = groups.into_values().collect();
+        ranked.sort_by_cached_key(|g| {
+            let tier = crate::db::match_tier(&g.best_item.title, &g.best_item.artist, &words);
+            let srank = crate::db::search_rank_fields(&g.best_item.title, &g.best_item.artist, &words);
+            let score_ord = (g.best_score * 1000.0).round() as i64;
+            (
+                tier,
+                std::cmp::Reverse(g.freq),
+                srank,
+                std::cmp::Reverse(score_ord),
+                std::cmp::Reverse(g.best_item.sync_type.clone()),
+                std::cmp::Reverse(g.best_item.id),
+            )
+        });
+        let start = offset.min(ranked.len());
+        let end = (start + limit).min(ranked.len());
+        Ok(ranked[start..end]
+            .iter()
+            .map(|g| g.best_item.clone())
+            .collect())
     }
 
     pub fn search(
@@ -244,6 +312,67 @@ impl SearchIndex {
             return Ok(exact);
         }
         self.run_query(q, title, artist, lim, off, true)
+    }
+
+    pub fn build_from_sqlite_dbs(
+        out_dir: &Path,
+        db_paths: &[std::path::PathBuf],
+        heap_bytes: usize,
+    ) -> Result<u64> {
+        if out_dir.exists() {
+            std::fs::remove_dir_all(out_dir)?;
+        }
+        std::fs::create_dir_all(out_dir)?;
+        let (schema, fields) = build_schema();
+        let index = Index::create_in_dir(out_dir, schema)?;
+        register_tokenizer(&index);
+        let mut writer = index.writer(heap_bytes.max(64_000_000))?;
+        let mut seen = std::collections::HashSet::<i64>::new();
+        let mut total: u64 = 0;
+
+        for db_path in db_paths {
+            let conn = rusqlite::Connection::open_with_flags(
+                db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .with_context(|| format!("failed to open {db_path:?}"))?;
+            conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -16000;")?;
+            let mut stmt = conn.prepare(
+                "SELECT id, title, artist, album, duration_ms, sync_level FROM tracks",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut file_rows: u64 = 0;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                if !seen.insert(id) {
+                    continue;
+                }
+                let title: String = r.get(1)?;
+                let artist: String = r.get(2)?;
+                let album: Option<String> = r.get(3)?;
+                let duration_ms: i64 = r.get(4)?;
+                let sync_level: i64 = r.get(5)?;
+                writer.add_document(doc!(
+                    fields.id => id,
+                    fields.title => title,
+                    fields.artist => artist,
+                    fields.album => album.as_deref().unwrap_or(""),
+                    fields.duration_ms => duration_ms.max(0) as u64,
+                    fields.sync_level => sync_level.max(1) as u64,
+                ))?;
+                file_rows += 1;
+                total += 1;
+                if total % 1_000_000 == 0 {
+                    tracing::info!(indexed = total, "tantivy indexing progress");
+                }
+            }
+            tracing::info!(db = ?db_path, rows = file_rows, total = total, "finished indexing db");
+        }
+
+        tracing::info!(total = total, "committing tantivy index...");
+        writer.commit()?;
+        writer.wait_merging_threads()?;
+        Ok(total)
     }
 }
 
