@@ -122,7 +122,13 @@
             <li><a href="#doc-track" data-doc-link><span class="method-mini method-get">GET</span><code>/v1/track/{id}</code></a></li>
             <li><a href="#doc-batch" data-doc-link><span class="method-mini method-post">POST</span><code>/v1/batch</code></a></li>
             <li><a href="#doc-upload" data-doc-link><span class="method-mini method-post">POST</span><code>/v1/lyrics</code></a></li>
+            <li><a href="#doc-collect" data-doc-link><span class="method-mini method-post">POST</span><code>/v1/collect</code></a></li>
+            <li><a href="#doc-challenge" data-doc-link><span class="method-mini method-post">POST</span><code>/api/request-challenge</code></a></li>
+            <li><a href="#doc-publish" data-doc-link><span class="method-mini method-post">POST</span><code>/api/publish</code></a></li>
             <li><a href="#doc-lrclib" data-doc-link><span class="method-mini method-get">GET</span><code>/api/get</code></a></li>
+            <li><a href="#doc-lrclib-id" data-doc-link><span class="method-mini method-get">GET</span><code>/api/get/{id}</code></a></li>
+            <li><a href="#doc-lrclib-search" data-doc-link><span class="method-mini method-get">GET</span><code>/api/search</code></a></li>
+            <li><a href="#doc-lrclib-v2-search" data-doc-link><span class="method-mini method-get">GET</span><code>/api/v2/search</code></a></li>
             <li><a href="#doc-health" data-doc-link><span class="method-mini method-get">GET</span><code>/health</code></a></li>
             <li><a href="#doc-stats" data-doc-link><span class="method-mini method-get">GET</span><code>/v1/stats</code></a></li>
           </ul>
@@ -173,11 +179,15 @@
 
       <section id="doc-contributing" class="doc-section" tabindex="-1">
         <h2>Contributing</h2>
-        <p>Uploads need a contributor key, sent as the <code>X-Contributor-Key</code> header. To get one, email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a>. Uploads never change existing data. They go into a separate layer that is checked first.</p>
+        <p>No contributor keys are required. There are two ways to push synced lyrics, and both run automatic quality checks (at least 2 lines, max 2000 lines, timestamps monotonic and within track duration + 30s). Plain-only and instrumental-only entries are not stored.</p>
+        <ul class="rules">
+          <li><code>Client</code><span>Normal rate-limited push from apps via <code>POST /v1/collect</code> (upgrade-only, fills missing ISRCs, missing songs, or line → word upgrades).</span></li>
+          <li><code>PoW</code><span>Request a single-use SHA-256 challenge at <code>POST /api/request-challenge</code>, find a <code>nonce</code> where <code>SHA256(prefix + nonce) &lt; target</code>, and send <code>X-Publish-Token: prefix:nonce</code> to <code>POST /api/publish</code> or <code>POST /v1/lyrics</code>. Challenges expire after 5 minutes.</span></li>
+        </ul>
         <ul class="rules">
           <li><code>201</code><span>New track, saved as line or word timed.</span></li>
           <li><code>200</code><span>Line-timed track upgraded to word timing.</span></li>
-          <li><code>409</code><span>Word-timed tracks are protected and can't be replaced.</span></li>
+          <li><code>409</code><span>Word-timed tracks (and line-timed tracks for line-only uploads) are protected and can't be replaced.</span></li>
         </ul>
       </section>
 
@@ -342,8 +352,8 @@
 
       <section id="doc-upload" class="doc-section endpoint" tabindex="-1">
         <div class="endpoint-sig"><span class="method-badge method-post">POST</span><code class="endpoint-path">/v1/lyrics</code></div>
-        <h2>Submit lyrics</h2>
-        <p>Add a missing track, or upgrade a line-timed one to word timing. Requires the <code>X-Contributor-Key</code> header. Send <code>ttml</code>, <code>lrc</code> or <code>lines</code>.</p>
+        <h2>Submit lyrics (Proof-of-Work)</h2>
+        <p>Add a missing track, or upgrade a line-timed one to word timing. Requires a valid single-use <code>X-Publish-Token: prefix:nonce</code> header from <code>POST /api/request-challenge</code> (no contributor key required). Send <code>ttml</code>, <code>lrc</code> or <code>lines</code>.</p>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>
@@ -370,6 +380,63 @@
         </div>
       </section>
 
+      <section id="doc-collect" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-post">POST</span><code class="endpoint-path">/v1/collect</code></div>
+        <h2>Client push (no PoW)</h2>
+        <p>Open IP-rate-limited endpoint for normal apps to contribute missing ISRCs, missing synced songs, or word-sync upgrades without solving Proof-of-Work. Never overwrites existing lyrics.</p>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-collect" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-collect" data-template="collect"></code></pre>
+        </div>
+      </section>
+
+      <section id="doc-challenge" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-post">POST</span><code class="endpoint-path">/api/request-challenge</code></div>
+        <h2>Request Proof-of-Work challenge</h2>
+        <p>Returns a single-use <code>prefix</code> and hex <code>target</code> (valid for 5 minutes). Find a <code>nonce</code> so <code>SHA256(prefix + nonce) &lt; target</code>, then pass <code>X-Publish-Token: prefix:nonce</code> when publishing.</p>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-challenge" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-challenge" data-template="challenge"></code></pre>
+        </div>
+      </section>
+
+      <section id="doc-publish" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-post">POST</span><code class="endpoint-path">/api/publish</code></div>
+        <h2>Publish lyrics (LRCLIB-compatible PoW)</h2>
+        <p>LRCLIB-format publish endpoint protected by <code>X-Publish-Token</code>. Accepts <code>trackName</code>, <code>artistName</code>, optional <code>albumName</code>, <code>duration</code>, <code>isrc</code>, and <code>syncedLyrics</code> (or <code>ttml</code> / <code>lines</code>). Rejects plain-only and instrumental-only submissions.</p>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-publish" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-publish" data-template="publish"></code></pre>
+        </div>
+      </section>
+
       <section id="doc-lrclib" class="doc-section endpoint" tabindex="-1">
         <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/api/get</code></div>
         <h2>LRCLIB-compatible lookup</h2>
@@ -388,6 +455,66 @@
           <pre tabindex="0"><code id="code-lrclib" data-template="lrclib"></code></pre>
         </div>
         <div class="try" data-try="lrclib"></div>
+      </section>
+
+      <section id="doc-lrclib-id" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/api/get/{id}</code></div>
+        <h2>LRCLIB lookup by track ID</h2>
+        <p>Direct lookup returning an LRCLIB-compatible lyrics object for a numeric track <code>id</code> (supports <code>Accept-Encoding: gzip</code>).</p>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-lrclib-id" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-lrclib-id" data-template="lrclib-id"></code></pre>
+        </div>
+        <div class="try" data-try="lrclib-id"></div>
+      </section>
+
+      <section id="doc-lrclib-search" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/api/search</code></div>
+        <h2>LRCLIB search</h2>
+        <p>Returns up to 20 matching LRCLIB-compatible lyrics objects. Accepts <code>q</code>, <code>track_name</code>, <code>artist_name</code> or <code>album_name</code>.</p>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-lrclib-search" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-lrclib-search" data-template="lrclib-search"></code></pre>
+        </div>
+        <div class="try" data-try="lrclib-search"></div>
+      </section>
+
+      <section id="doc-lrclib-v2-search" class="doc-section endpoint" tabindex="-1">
+        <div class="endpoint-sig"><span class="method-badge method-get">GET</span><code class="endpoint-path">/api/v2/search</code></div>
+        <h2>LRCLIB lightweight search (v2)</h2>
+        <p>Same search parameters as <code>/api/search</code>, returning summary track records without heavy lyrics payloads (includes <code>syncType</code>).</p>
+        <div class="code-card" data-code-group="lang">
+          <div class="code-card-head">
+            <div class="code-tabs" role="tablist" aria-label="Language">
+              <button type="button" role="tab" aria-selected="true" class="code-tab active" data-lang="curl">cURL</button>
+              <button type="button" role="tab" aria-selected="false" class="code-tab" data-lang="js">Fetch</button>
+            </div>
+            <span class="copy-wrap">
+              <button type="button" class="copy-button" command="--copy" commandfor="code-lrclib-v2-search" aria-label="Copy example">Copy</button>
+              <span class="copy-tip" role="status"></span>
+            </span>
+          </div>
+          <pre tabindex="0"><code id="code-lrclib-v2-search" data-template="lrclib-v2-search"></code></pre>
+        </div>
+        <div class="try" data-try="lrclib-v2-search"></div>
       </section>
 
       <section id="doc-health" class="doc-section endpoint" tabindex="-1">
@@ -463,11 +590,11 @@
           <table>
             <thead><tr><th>Status</th><th>When</th></tr></thead>
             <tbody>
-              <tr><td><code>400</code></td><td>Missing title and artist or ID, invalid TTML or LRC, or more than 10 batch items.</td></tr>
-              <tr><td><code>403</code></td><td>Missing or invalid contributor key.</td></tr>
+              <tr><td><code>400</code></td><td>Missing title and artist or ID, invalid TTML/LRC, failed line/timestamp quality check, plain/instrumental-only publish, or more than 10 batch items.</td></tr>
+              <tr><td><code>403</code></td><td>Missing, expired, replayed, or invalid <code>X-Publish-Token</code> Proof-of-Work header.</td></tr>
               <tr><td><code>404</code></td><td>No lyrics found. Try search.</td></tr>
               <tr><td><code>409</code></td><td>The track already has word timing, or a line-timed upload targets a line-timed track.</td></tr>
-              <tr><td><code>429</code></td><td>Rate limit reached. Wait for the <code>Retry-After</code> header, or email hello@clashprojects.in to lift the limit.</td></tr>
+              <tr><td><code>429</code></td><td>Rate limit reached. Wait for the <code>Retry-After</code> header.</td></tr>
             </tbody>
           </table>
         </div>
@@ -486,7 +613,13 @@
           <a href="#doc-track">Track info</a>
           <a href="#doc-batch">Batch lookup</a>
           <a href="#doc-upload">Submit lyrics</a>
-          <a href="#doc-lrclib">LRCLIB-compatible</a>
+          <a href="#doc-collect">Client push</a>
+          <a href="#doc-challenge">PoW challenge</a>
+          <a href="#doc-publish">LRCLIB publish</a>
+          <a href="#doc-lrclib">LRCLIB get</a>
+          <a href="#doc-lrclib-id">LRCLIB get by ID</a>
+          <a href="#doc-lrclib-search">LRCLIB search</a>
+          <a href="#doc-lrclib-v2-search">LRCLIB search v2</a>
           <a href="#doc-health">Health</a>
           <a href="#doc-stats">Request stats</a>
           <a href="#doc-formats">Lyrics object</a>
@@ -516,7 +649,7 @@
     </section>
     <section>
       <h2>Contributions</h2>
-      <p>If you submit lyrics with a contributor key, you confirm you have the right to share them, and you allow us to store, show and serve them through the site and the API.</p>
+      <p>If you submit lyrics via client push or Proof-of-Work publishing, you confirm you have the right to share them, and you allow us to store, show and serve them through the site and the API.</p>
     </section>
     <section>
       <h2>No warranty</h2>
@@ -559,7 +692,7 @@
     </section>
     <section>
       <h2>Contributions and contact</h2>
-      <p>Lyrics submitted with a contributor key are stored and shown publicly. We do not sell or share personal data. For any privacy question or request, email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a>.</p>
+      <p>Submitted lyrics are stored and shown publicly. We do not sell or share personal data. For any privacy question or request, email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a>.</p>
     </section>
   </main>
 
@@ -585,8 +718,8 @@
       <p>Mirror or download the whole catalog through the API, resell access to it, get around the rate limits with many IP addresses, or use it in a way that harms the service or other users.</p>
     </section>
     <section>
-      <h2>Contributor keys</h2>
-      <p>Keys are personal: do not share or publish them. Only submit lyrics you have the right to share. We can revoke a key at any time.</p>
+      <h2>Submissions</h2>
+      <p>No contributor keys are required. Submit synced lyrics via rate-limited client push (<code>/v1/collect</code>) or Proof-of-Work publishing (<code>/api/request-challenge</code> → <code>/api/publish</code> or <code>/v1/lyrics</code>). Only submit lyrics you have the right to share.</p>
     </section>
     <section>
       <h2>Lyrics rights and availability</h2>
@@ -669,7 +802,7 @@
     </section>
     <section>
       <h2>Contributing</h2>
-      <p>Contributing needs a contributor key, issued by the admins. To request one, email <a href="mailto:hello@clashprojects.in">hello@clashprojects.in</a>.</p>
+      <p>No contributor key required. Push synced lyrics from apps via <code>POST /v1/collect</code> or publish with Proof-of-Work via <code>POST /api/request-challenge</code> and <code>POST /api/publish</code> (or <code>POST /v1/lyrics</code>). See the <a href="/docs" data-view-link="api">API docs</a>.</p>
     </section>
     <section id="source">
       <h2>Source code</h2>
@@ -678,7 +811,7 @@
 
     <section id="credits">
       <h2>Credits</h2>
-      <p><a href="https://lrclib.net" target="_blank" rel="noopener noreferrer">LRCLIB</a> inspired this project and shares an open lyrics dataset. Word-synced lyrics come from the <a href="https://github.com/amll-dev/amll-ttml-db" target="_blank" rel="noopener noreferrer">AMLL TTML DB</a> by amll-dev. The dataset was collected and curated by <a href="https://github.com/Clash-Projects" target="_blank" rel="noopener noreferrer">Clash Projects</a>. Lyrics belong to their respective owners.</p>
+      <p>Special thanks to <a href="https://github.com/Paxsenix0" target="_blank" rel="noopener noreferrer">Paxsenix0 (Alex)</a> for sharing the lyrics database with us, and to <a href="https://lrclib.net" target="_blank" rel="noopener noreferrer">LRCLIB</a> for inspiring this project and publishing open database dumps. Word-synced lyrics also come from the <a href="https://github.com/amll-dev/amll-ttml-db" target="_blank" rel="noopener noreferrer">AMLL TTML DB</a> by amll-dev. The dataset was collected and curated by <a href="https://github.com/Clash-Projects" target="_blank" rel="noopener noreferrer">Clash Projects</a>. Lyrics belong to their respective owners.</p>
     </section>
 
     <section id="terms">
@@ -703,6 +836,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="./app.js?v=18" type="module"></script>
+  <script src="./app.js?v=19" type="module"></script>
 </body>
 </html>
